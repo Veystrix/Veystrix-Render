@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.dylib
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# C++ / CMake / Metal
+cpp/build/
+*.o
+*.a
+*.metallib
+*.air
+
+# Models, weights, and generated outputs
+models/
+weights/
+shards/
+outputs/
+*.safetensors
+*.bin
+*.gguf
+*.png
+*.jpg
+*.webp
+
+# macOS / Editors
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/

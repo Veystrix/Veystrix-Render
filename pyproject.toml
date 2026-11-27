@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "veystrix-render"
+version = "0.1.0"
+description = "SSD-streamed local image generation for Apple Silicon"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+authors = [
+    { name = "Vardhanapu Kiran Vincent" },
+]
+keywords = ["apple-silicon", "mlx", "metal", "ssd-streaming", "image-generation", "moe"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: C++",
+    "Topic :: Multimedia :: Graphics",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "mlx>=0.21.0",
+    "numpy>=1.26.0",
+    "safetensors>=0.4.3",
+    "huggingface-hub>=0.25.0",
+    "tokenizers>=0.20.0",
+    "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+veystrix-render = "veystrix_render.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["veystrix_render*"]
+
+[tool.setuptools.package-data]
+veystrix_render = ["web/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

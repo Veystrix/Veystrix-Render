@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Veystrix-Render Studio</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #131822;
+      --border: #232b3a;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #4f8cff;
+      --danger: #f85149;
+      --ok: #3fb950;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 24px;
+      border-bottom: 1px solid var(--border);
+      background: var(--panel);
+    }
+    .brand { font-weight: 600; font-size: 16px; letter-spacing: 0.2px; }
+    .status-pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-pill.ready { color: var(--ok); border-color: rgba(63,185,80,0.4); }
+    main {
+      max-width: 1180px;
+      margin: 24px auto;
+      padding: 0 20px;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      gap: 20px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+    }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+    textarea, select, input[type="number"] {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+      font-size: 13px;
+    }
+    textarea { min-height: 96px; resize: vertical; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .toggle { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+    .actions { display: flex; gap: 10px; margin-top: 16px; }
+    button {
+      flex: 1;
+      padding: 10px 14px;
+      border: none;
+      border-radius: 6px;
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    #btn-generate { background: var(--accent); color: #fff; }
+    #btn-cancel { background: var(--danger); color: #fff; display: none; }
+    .metrics {
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 12px;
+    }
+    .preview-box {
+      aspect-ratio: 1 / 1;
+      background: #07090d;
+      border: 1px dashed var(--border);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    .preview-box img { max-width: 100%; max-height: 100%; display: block; }
+    .gallery {
+      margin-top: 20px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+      gap: 12px;
+    }
+    .gal-item {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      font-size: 12px;
+    }
+    .gal-item img { width: 100%; aspect-ratio: 1/1; object-fit: cover; display: block; }
+    .gal-meta { padding: 8px; color: var(--muted); }
+    .gal-meta a { color: var(--accent); text-decoration: none; margin-right: 8px; }
+    @media (max-width: 840px) { main { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">Veystrix-Render Studio</div>
+    <div id="model-status" class="status-pill">Checking model status...</div>
+  </header>
+
+  <main>
+    <section class="card">
+      <label for="prompt">Prompt</label>
+      <textarea id="prompt" placeholder="Describe the image to generate locally..."></textarea>
+
+      <label for="size">Resolution</label>
+      <select id="size">
+        <option value="1024x1024">1024x1024 (Square)</option>
+        <option value="1184x880">1184x880 (Landscape 4:3)</option>
+        <option value="1248x832">1248x832 (Landscape 3:2)</option>
+        <option value="880x1184">880x1184 (Portrait 3:4)</option>
+      </select>
+
+      <div class="row">
+        <div>
+          <label for="seed">Seed</label>
+          <input id="seed" type="number" value="42" />
+        </div>
+        <div>
+          <label for="temperature">Temperature</label>
+          <input id="temperature" type="number" step="0.05" min="0" max="2" value="0.9" />
+        </div>
+      </div>
+
+      <label class="toggle">
+        <input id="live-preview" type="checkbox" />
+        <span>Live progressive preview (reserves ~0.65 GiB)</span>
+      </label>
+
+      <div class="actions">
+        <button id="btn-generate">Generate</button>
+        <button id="btn-cancel">Cancel</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="metrics">
+        <span id="m-status">Idle</span>
+        <span id="m-rows">Row 0 / 64</span>
+        <span id="m-tps">0.0 tok/s</span>
+        <span id="m-ram">Pool 0.0 MB</span>
+      </div>
+      <div class="preview-box" id="preview-box">
+        <span style="color: var(--muted); font-size: 13px;">Rendered image will appear here</span>
+      </div>
+      <h3 style="margin: 20px 0 8px; font-size: 14px;">Local Gallery</h3>
+      <div class="gallery" id="gallery"></div>
+    </section>
+  </main>
+
+  <script>
+    let activeJobId = null;
+    let activeEs = null;
+
+    async function refreshStatus() {
+      const res = await fetch("/api/status");
+      const data = await res.json();
+      const pill = document.getElementById("model-status");
+      pill.textContent = data.weights_ready ? "Model Ready" : data.message;
+      pill.className = "status-pill" + (data.weights_ready ? " ready" : "");
+    }
+
+    async function refreshGallery() {
+      const res = await fetch("/api/gallery");
+      const data = await res.json();
+      const gal = document.getElementById("gallery");
+      gal.innerHTML = "";
+      for (const item of data.items) {
+        const div = document.createElement("div");
+        div.className = "gal-item";
+        div.innerHTML = `
+          <img src="${item.image_url}" alt="render" />
+          <div class="gal-meta">
+            <div>Seed ${item.seed} · ${item.elapsed_sec}s</div>
+            <div style="margin-top:4px;">
+              <a href="${item.permalink}">Permalink</a>
+              <a href="${item.image_url}" download="${item.job_id}.png">Download PNG</a>
+            </div>
+          </div>
+        `;
+        gal.appendChild(div);
+      }
+    }
+
+    function updateMetrics(d) {
+      document.getElementById("m-status").textContent = d.error ? `Error: ${d.error}` : d.status;
+      document.getElementById("m-rows").textContent = `Row ${d.rows_done} / ${d.rows_total}`;
+      document.getElementById("m-tps").textContent = `${d.tokens_per_sec} tok/s`;
+      document.getElementById("m-ram").textContent = `Pool ${d.pool_resident_mb} MB`;
+      if (d.preview_b64) {
+        document.getElementById("preview-box").innerHTML =
+          `<img src="data:image/png;base64,${d.preview_b64}" alt="preview" />`;
+      } else if (d.image_url) {
+        document.getElementById("preview-box").innerHTML =
+          `<img src="${d.image_url}" alt="result" />`;
+      }
+    }
+
+    function attachJob(jobId) {
+      activeJobId = jobId;
+      if (activeEs) activeEs.close();
+      document.getElementById("btn-cancel").style.display = "block";
+      activeEs = new EventSource(`/api/jobs/${jobId}/events`);
+      activeEs.onmessage = (ev) => {
+        const d = JSON.parse(ev.data);
+        updateMetrics(d);
+        if (d.status === "done" || d.status === "error" || d.status === "cancelled") {
+          activeEs.close();
+          document.getElementById("btn-cancel").style.display = "none";
+          refreshGallery();
+        }
+      };
+    }
+
+    document.getElementById("btn-generate").onclick = async () => {
+      const payload = {
+        prompt: document.getElementById("prompt").value,
+        size: document.getElementById("size").value,
+        seed: Number(document.getElementById("seed").value),
+        temperature: Number(document.getElementById("temperature").value),
+        live_preview: document.getElementById("live-preview").checked,
+      };
+      const res = await fetch("/api/generate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        document.getElementById("m-status").textContent = `Error: ${data.error}`;
+        return;
+      }
+      history.replaceState(null, "", data.redirect_url);
+      attachJob(data.job_id);
+    };
+
+    document.getElementById("btn-cancel").onclick = async () => {
+      if (!activeJobId) return;
+      await fetch(`/api/jobs/${activeJobId}/cancel`, { method: "POST" });
+    };
+
+    const params = new URLSearchParams(window.location.search);
+    if (params.get("job")) {
+      fetch(`/api/jobs/${params.get("job")}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => { if (d) updateMetrics(d); });
+    }
+
+    refreshStatus();
+    refreshGallery();
+  </script>
+</body>
+</html>
