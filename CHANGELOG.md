@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Stage 1 Qwen3-VL 50th-layer text encoder + Image VAE CNN encoder (up to 16 reference images) with post-stage unload and `mx.clear_cache()`.
   - Stage 2 50-layer dense single-stream BF16 DiT (`hidden_size=5376`, 56 heads, `FFN=14336`, 3D multimodal RoPE, FP32 resident head), fixed 6-step PDD scheduler (`guidance_scale=1.0`), and 1-layer double-buffered single-thread SSD prefetch (`--no-prefetch` fallback).
   - Stage 3 24-layer 2D ViT VAE decoder (`16x` downsampling, 24 latent channels) supporting up to `4096x4096`.
+  - Aligned `dit_h3` to `VisualInference/MiniMax-H3-Image-MLX-bf16` (zero-copy `mx.load` BF16, precomputed 7-timestep AdaLN tables, `pdd_proj_out.0..5` F32 heads, 2-layer `token_refiner`, streamed Qwen3-VL layers `0..49`, and 24-layer 2D ViT VAE with register tokens and latent mean/std).
+  - Added `veystrix-render doctor`, `--size auto` for `<Picture 1>` aspect matching, drag-and-drop multi-reference badges in Web Studio, and defaulted CLI/Web Studio to `h3-image`.
   - Per-layer shard splitter (`veystrix-render convert --model h3-image <src> <dst>`).
   - CLI `--model h3-image` support for `download`, `convert`, and `generate` (`--ref`, `--no-prefetch`).
   - Web Studio model selector, license notice badges, multi-reference image upload, and stage/layer SSE progress.

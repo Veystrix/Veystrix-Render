@@ -11,11 +11,11 @@
   3. **Stage 3 (On-Demand 2D ViT VAE Decode):** Loads the 24-layer 2D ViT VAE decoder (`16x` spatial downsampling, `24` channels), renders RGB PNG (1024x1024 up to 4096x4096), and unloads.
 
 ```bash
+veystrix-render doctor
 veystrix-render download --model h3-image
-veystrix-render convert --model h3-image ~/.veystrix-render/raw-h3 ~/.veystrix-render/models/minimax-h3-image
-veystrix-render generate "a sunlit alpine valley" --model h3-image --size 1024x1024 --seed 42 --out valley.png
-# Multi-reference editing (up to 16 images):
-veystrix-render generate "studio portrait in golden light" --model h3-image --ref subject.png --out portrait.png
+veystrix-render generate "a sunlit alpine valley with a clear mountain lake" --size 1024x1024 --seed 42 --out valley.png
+# Multi-reference editing using <Picture 1>, <Picture 2>, ... (up to 16 images):
+veystrix-render generate "studio portrait of <Picture 1> in golden light" --size auto --ref subject.png --out portrait.png
 ```
 
 ### 2. `nvidia/Nemotron-Labs-Image-30B-A3B` (AR-MoE)

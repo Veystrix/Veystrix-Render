@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -22,12 +22,17 @@ class H3DiTConfig:
     num_layers: int = 50
     hidden_size: int = 5376
     num_attention_heads: int = 56
+    head_dim: int = 128
     ffn_hidden_size: int = 14336
     latent_channels: int = 24
     patch_size: int = 2  # 2x2 latent patch -> 32x32 pixels per token (with 16x VAE)
     vae_spatial_downsample: int = 16
-    text_hidden_size: int = 3584
+    text_hidden_size: int = 5120
     text_layer_idx: int = 50
+    text_num_heads: int = 64
+    text_num_kv_heads: int = 8
+    text_head_dim: int = 128
+    text_intermediate_size: int = 25600
     max_ref_images: int = 16
     num_inference_steps: int = 6
     guidance_scale: float = 1.0
@@ -35,8 +40,8 @@ class H3DiTConfig:
     norm_eps: float = 1e-6
 
     @property
-    def head_dim(self) -> int:
-        return self.hidden_size // self.num_attention_heads
+    def attn_inner_dim(self) -> int:
+        return self.num_attention_heads * self.head_dim
 
     @property
     def patch_dim(self) -> int:
@@ -50,6 +55,10 @@ class H3DiTConfig:
     @classmethod
     def from_json(cls, path: Path) -> H3DiTConfig:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if "dit" in raw and isinstance(raw["dit"], dict):
+            dit_sec = raw["dit"]
+            filtered = {k: v for k, v in dit_sec.items() if k in cls.__dataclass_fields__}
+            return cls(**filtered)
         if "dit_config" in raw and isinstance(raw["dit_config"], dict):
             raw = raw["dit_config"]
         return cls.from_dict(raw)
@@ -62,11 +71,18 @@ class H3VAEConfig:
     latent_channels: int = 24
     spatial_downsample: int = 16
     width: int = 1024
-    layers: int = 24
-    heads: int = 16
-    mlp_ratio: int = 4
-    rope_theta: float = 10000.0
-    norm_eps: float = 1e-6
+    decoder_num_layers: int = 24
+    decoder_num_attention_heads: int = 16
+    decoder_attention_head_dim: int = 64
+    decoder_num_register_tokens: int = 4
+    decoder_ffn_mult: int = 4
+    decoder_rope_theta: float = 100.0
+    decoder_rope_dim_ratio: float = 0.5
+    decoder_norm_eps: float = 1e-5
+    latents_mean: list[float] = field(default_factory=lambda: [0.0] * 24)
+    latents_std: list[float] = field(default_factory=lambda: [1.0] * 24)
+    tile: int = 256
+    min_overlap: int = 64
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> H3VAEConfig:

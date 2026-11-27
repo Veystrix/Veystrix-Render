@@ -19,7 +19,7 @@ from veystrix_render.backends.dit_h3.config import (
 from veystrix_render.backends.dit_h3.dit import H3DiTResidentHead, LayerStreamLoader
 from veystrix_render.backends.dit_h3.scheduler import PDD6StepScheduler
 from veystrix_render.backends.dit_h3.text_encoder import (
-    H3TextEncoder,
+    Qwen3VLStreamTextEncoder,
     build_grid_coords,
     pack_single_stream_conditioning,
     patchify_latents_2x2,
@@ -30,7 +30,7 @@ from veystrix_render.backends.dit_h3.vae import H3ImageVAEEncoder, H3ViTVAEDecod
 
 @dataclass
 class H3ModelStatus:
-    """Readiness status for converted MiniMax-H3-Image shards."""
+    """Readiness status for local MiniMax-H3-Image BF16 shards."""
 
     model_dir: Path
     ready: bool
@@ -38,21 +38,28 @@ class H3ModelStatus:
 
 
 def inspect_h3_status(model_dir: Path) -> H3ModelStatus:
-    """Check whether converted H3-Image per-layer shards exist."""
+    """Check whether MiniMax-H3-Image-MLX-bf16 or converted H3-Image shards exist."""
     if not model_dir.exists():
         return H3ModelStatus(
             model_dir=model_dir,
             ready=False,
             message=f"H3-Image directory not found: {model_dir}",
         )
-    has_manifest = (model_dir / "h3_manifest.json").exists()
-    has_layer0 = (model_dir / "layer_00.safetensors").exists()
-    if has_manifest and has_layer0:
-        return H3ModelStatus(model_dir=model_dir, ready=True, message="H3-Image Ready")
+    has_mlx_bf16 = (
+        (model_dir / "dit" / "core.safetensors").exists()
+        and (model_dir / "dit" / "blocks" / "00.safetensors").exists()
+        and (model_dir / "vae" / "diffusion_pytorch_model.safetensors").exists()
+    )
+    has_converted = (model_dir / "h3_manifest.json").exists() and (
+        (model_dir / "layer_00.safetensors").exists()
+        or (model_dir / "dit" / "blocks" / "00.safetensors").exists()
+    )
+    if has_mlx_bf16 or has_converted:
+        return H3ModelStatus(model_dir=model_dir, ready=True, message="H3-Image BF16 Ready")
     return H3ModelStatus(
         model_dir=model_dir,
         ready=False,
-        message="Run `veystrix-render download --model h3-image` and `veystrix-render convert --model h3-image`.",
+        message="Run `veystrix-render download --model h3-image`.",
     )
 
 
@@ -80,9 +87,14 @@ class MiniMaxH3Runner:
             if (self.model_dir / "config.json").exists()
             else H3DiTConfig()
         )
+        vae_cfg_path = (
+            self.model_dir / "vae" / "config.json"
+            if (self.model_dir / "vae" / "config.json").exists()
+            else self.model_dir / "vae_config.json"
+        )
         self.vae_cfg = vae_config or (
-            H3VAEConfig.from_json(self.model_dir / "vae_config.json")
-            if (self.model_dir / "vae_config.json").exists()
+            H3VAEConfig.from_json(vae_cfg_path)
+            if vae_cfg_path.exists()
             else H3VAEConfig()
         )
 
@@ -100,7 +112,7 @@ class MiniMaxH3Runner:
         negative_prompt: str | None = None,
     ) -> bytes:
         """Run Stage 1 (Encode) -> Stage 2 (6-step 50-layer SSD DiT) -> Stage 3 (ViT VAE)."""
-        del temperature, top_p, live_preview  # Fixed 6-step deterministic flow matching.
+        del temperature, top_p, live_preview
         validate_h3_resolution(width, height)
         scheduler = PDD6StepScheduler(
             num_inference_steps=self.dit_cfg.num_inference_steps,
@@ -131,16 +143,23 @@ class MiniMaxH3Runner:
                 raise RuntimeError("Generation cancelled")
 
         # ------------------------------------------------------------------ #
-        # Stage 1: Text & Reference Encoding (Run Once, Then Unload)         #
+        # Stage 1: Text & Reference Encoding (Streamed, Then Unloaded)       #
         # ------------------------------------------------------------------ #
-        _emit("Encoding", 0, 0)
-        text_enc: H3TextEncoder | None = H3TextEncoder.from_pretrained(
+        text_enc: Qwen3VLStreamTextEncoder | None = Qwen3VLStreamTextEncoder(
             self.model_dir,
             hidden_size=self.dit_cfg.text_hidden_size,
-            target_layer=self.dit_cfg.text_layer_idx,
+            num_layers=self.dit_cfg.text_layer_idx,
+            num_heads=self.dit_cfg.text_num_heads,
+            num_kv_heads=self.dit_cfg.text_num_kv_heads,
+            head_dim=self.dit_cfg.text_head_dim,
+            intermediate_size=self.dit_cfg.text_intermediate_size,
         )
-        tok_path = self.model_dir / "tokenizer.json"
-        text_embeds = text_enc.encode_prompt(prompt, tokenizer_path=tok_path)
+        text_embeds = text_enc.encode_prompt(
+            prompt,
+            on_layer=lambda l_idx, n_l: _emit(
+                f"Stage 1/3: Encoding Prompt [Layer {l_idx}/{n_l}]", 0, l_idx
+            ),
+        )
 
         ref_latents: list[mx.array] = []
         if reference_images:
@@ -189,7 +208,7 @@ class MiniMaxH3Runner:
                 img_coords = build_grid_coords(stream_id=1, gh=gh, gw=gw)
 
                 img_h, txt_h, ref_h = resident_head.project_inputs(
-                    img_patches, packed.text_embeds, packed.ref_patches
+                    img_patches, packed.text_embeds, packed.ref_patches, packed.text_coords
                 )
                 seq_parts = [img_h, txt_h]
                 coord_parts = [img_coords, packed.text_coords]
@@ -207,7 +226,7 @@ class MiniMaxH3Runner:
 
                 for layer_idx in range(total_layers):
                     _emit(
-                        f"Denoising Step {step_idx + 1}/{total_steps} · Layer {layer_idx + 1}/{total_layers}",
+                        f"Stage 2/3: Denoising [Step {step_idx + 1}/{total_steps} · Layer {layer_idx + 1}/{total_layers}]",
                         step_idx + 1,
                         layer_idx + 1,
                     )
@@ -215,12 +234,12 @@ class MiniMaxH3Runner:
                         loader.schedule_prefetch(layer_idx + 1)
 
                     layer = loader.acquire_layer(layer_idx)
-                    x = layer(x, cond, coords)
+                    x = layer(x, coords, step_idx=step_idx, n_img=n_img)
                     mx.eval(x)
                     del layer
                     mx.clear_cache()
 
-                vel_patches = resident_head.project_output(x[:, :n_img, :], cond)
+                vel_patches = resident_head.project_output(x[:, :n_img, :], cond, step_idx=step_idx)
                 vel_latents = unpatchify_latents_2x2(
                     vel_patches, gh, gw, self.dit_cfg.latent_channels, self.dit_cfg.patch_size
                 )
@@ -235,7 +254,7 @@ class MiniMaxH3Runner:
         # ------------------------------------------------------------------ #
         # Stage 3: 2D ViT VAE Pixel Decode (Load on Demand, Then Unload)     #
         # ------------------------------------------------------------------ #
-        _emit("Decoding VAE", total_steps, total_layers)
+        _emit("Stage 3/3: Decoding VAE", total_steps, total_layers)
         vae_dec: H3ViTVAEDecoder | None = H3ViTVAEDecoder.from_pretrained(
             self.model_dir, self.vae_cfg
         )

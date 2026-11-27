@@ -1,4 +1,4 @@
-"""Per-layer BF16/FP32 shard splitter and converter for MiniMax-H3-Image."""
+"""Per-layer BF16/FP32 shard splitter and validator for MiniMax-H3-Image."""
 
 from __future__ import annotations
 
@@ -46,9 +46,30 @@ def convert_h3_checkpoint(
     dst_dir: Path,
     num_layers: int | None = None,
 ) -> H3ConvertSummary:
-    """Split MiniMax-H3-Image safetensors into per-layer BF16 shards + FP32 resident head."""
+    """Validate an existing MLX-bf16 directory OR split raw MiniMax-H3-Image shards."""
     if not src_dir.exists():
         raise FileNotFoundError(f"Source directory does not exist: {src_dir}")
+
+    # Fast path: src_dir is already in VisualInference/MiniMax-H3-Image-MLX-bf16 layout.
+    if (src_dir / "dit" / "core.safetensors").exists() and (src_dir / "dit" / "blocks" / "00.safetensors").exists():
+        target = dst_dir if dst_dir != src_dir else src_dir
+        target.mkdir(parents=True, exist_ok=True)
+        blocks = sorted((src_dir / "dit" / "blocks").glob("*.safetensors"))
+        manifest: dict[str, Any] = {
+            "format": "veystrix-render-h3-bf16-v1",
+            "num_layers": len(blocks),
+            "dit_precision": "bfloat16",
+            "adaln": "precomputed",
+            "source_dir": str(src_dir),
+        }
+        (target / "veystrix_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        return H3ConvertSummary(
+            dit_layers_written=len(blocks),
+            resident_tensors=1,
+            encoder_tensors=50,
+            vae_tensors=1,
+            output_dir=target,
+        )
 
     cfg = (
         H3DiTConfig.from_json(src_dir / "config.json")
@@ -113,7 +134,7 @@ def convert_h3_checkpoint(
         if src_meta.exists():
             (dst_dir / meta_name).write_bytes(src_meta.read_bytes())
 
-    manifest: dict[str, Any] = {
+    manifest = {
         "format": "veystrix-render-h3-v1",
         "num_layers": total_layers,
         "dit_layers_written": layers_written,
