@@ -2,8 +2,23 @@
 
 **Veystrix-Render** (`v0.1.0`) is a standalone, Apache 2.0 macOS engine for SSD-streamed local image generation on Apple Silicon, engineered for 16 GB unified-memory Macs (such as the M4 MacBook Air).
 
-## Highlights (`0.1.0`)
+## Supported Models
 
+### 1. `MiniMaxAI/MiniMax-H3-Image` (33.1B Dense Single-Stream DiT, 6-Step)
+- **3-Stage Memory-Disciplined Pipeline (~2.5–4.0 GB peak RAM at 1024x1024):**
+  1. **Stage 1 (Encode & Unload):** Runs the Qwen3-VL 50th-layer text encoder and optional Image VAE CNN encoder (up to 16 reference images), packs into a single-stream conditioning sequence, then drops encoders and calls `mx.clear_cache()`.
+  2. **Stage 2 (SSD-Streamed 50-Layer DiT, Fixed 6 Steps):** Streams `layer_00.safetensors` … `layer_49.safetensors` in **BF16** (with small embeddings/timestep/output head resident in **FP32**) using a 1-layer single-thread async prefetch (`--no-prefetch` fallback) and PDD-distilled 6-step flow matching (`guidance_scale=1.0`).
+  3. **Stage 3 (On-Demand 2D ViT VAE Decode):** Loads the 24-layer 2D ViT VAE decoder (`16x` spatial downsampling, `24` channels), renders RGB PNG (1024x1024 up to 4096x4096), and unloads.
+
+```bash
+veystrix-render download --model h3-image
+veystrix-render convert --model h3-image ~/.veystrix-render/raw-h3 ~/.veystrix-render/models/minimax-h3-image
+veystrix-render generate "a sunlit alpine valley" --model h3-image --size 1024x1024 --seed 42 --out valley.png
+# Multi-reference editing (up to 16 images):
+veystrix-render generate "studio portrait in golden light" --model h3-image --ref subject.png --out portrait.png
+```
+
+### 2. `nvidia/Nemotron-Labs-Image-30B-A3B` (AR-MoE)
 - **SSD-Streamed 30B-A3B Autoregressive Image Generation:** Runs `nvidia/Nemotron-Labs-Image-30B-A3B` (52-layer hybrid Mamba-2 + GQA + Sparse MoE) with an S3-FIFO expert pool and bounded `<= 4` thread positioned reads (`pread`) so peak MLX/process RAM stays under `11.8 GB` and swap under `3 GB`.
 - **Group-64 Mixed-Precision Packer:** Quantizes routed experts to 4-bit (`group_size=64`), shared experts to 8-bit (`group_size=64`), and preserves `lm_head`, router, norms, convolutions, embeddings, and the 196,560-entry Leech-lattice codebook in `bfloat16`.
 - **`lm_head` Visual-Row RAM Slicing:** Once `<|img_start|>` is emitted, `lm_head` matmuls are restricted to the 196,560 visual codebook rows plus `<|vis_row|>` and `<|img_end|>`, saving ~700 MB of hot RAM.
@@ -66,4 +81,6 @@ Supported presets: `1024x1024`, `1184x880`, `1248x832`, `880x1184`, or any posit
 ## License
 
 - **Veystrix-Render Source Code:** Licensed under the **Apache License, Version 2.0** (`Copyright 2026 Vardhanapu Kiran Vincent`). See [LICENSE](LICENSE) and [NOTICE](NOTICE).
-- **Model Weights:** `nvidia/Nemotron-Labs-Image-30B-A3B` weights are **not** included in this repository and are licensed by NVIDIA for **non-commercial research and evaluation only**. Users are responsible for complying with NVIDIA's model license when downloading and using upstream weights.
+- **MiniMax-H3-Image Weights:** `MiniMaxAI/MiniMax-H3-Image` weights are **not** included in this repository and are governed by the **MiniMax-H3-Image Community License** (which excludes the US, EU, UK, and South Korea, and requires written permission above \$1M annual revenue or for third-party hosted services).
+- **Nemotron-Labs-Image-30B-A3B Weights:** `nvidia/Nemotron-Labs-Image-30B-A3B` weights are **not** included in this repository and are licensed by NVIDIA for **non-commercial research and evaluation only**. Users are responsible for complying with upstream model weight licenses.
+

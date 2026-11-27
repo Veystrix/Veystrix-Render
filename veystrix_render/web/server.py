@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
-import os
 import queue
 import socket
 import threading
@@ -18,6 +18,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
 
+from PIL import Image
+
 from veystrix_render import __version__
 from veystrix_render.backends.ar_image.prompt_grid import (
     RESOLUTION_PRESETS,
@@ -28,6 +30,14 @@ from veystrix_render.backends.ar_image.runner import (
     inspect_model_status,
 )
 from veystrix_render.backends.base import GenerationProgress
+from veystrix_render.backends.dit_h3.config import (
+    H3_COMMUNITY_LICENSE_NOTICE,
+    validate_h3_resolution,
+)
+from veystrix_render.backends.dit_h3.runner import (
+    MiniMaxH3Runner,
+    inspect_h3_status,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -37,13 +47,16 @@ class RenderJob:
     """Tracks a single image generation job and its SSE subscribers."""
 
     job_id: str
+    model: str
     prompt: str
     width: int
     height: int
     seed: int
     temperature: float
     live_preview: bool
+    reference_images: list[Image.Image] = field(default_factory=list)
     status: str = "queued"  # queued | running | done | cancelled | error
+    phase: str = "queued"
     error: str | None = None
     created_at: float = field(default_factory=time.time)
     elapsed_sec: float = 0.0
@@ -60,6 +73,7 @@ class RenderJob:
     def to_dict(self) -> dict[str, Any]:
         return {
             "job_id": self.job_id,
+            "model": self.model,
             "prompt": self.prompt,
             "width": self.width,
             "height": self.height,
@@ -67,6 +81,7 @@ class RenderJob:
             "temperature": self.temperature,
             "live_preview": self.live_preview,
             "status": self.status,
+            "phase": self.phase,
             "error": self.error,
             "created_at": self.created_at,
             "elapsed_sec": round(self.elapsed_sec, 2),
@@ -84,6 +99,17 @@ class RenderJob:
                 q.put(event)
 
 
+def _decode_data_url_images(raw_refs: list[str]) -> list[Image.Image]:
+    if len(raw_refs) > 16:
+        raise ValueError("At most 16 reference images are supported")
+    images: list[Image.Image] = []
+    for item in raw_refs:
+        b64 = item.split(",", 1)[1] if "," in item else item
+        raw = base64.b64decode(b64)
+        images.append(Image.open(io.BytesIO(raw)).convert("RGB"))
+    return images
+
+
 class StudioState:
     """In-memory + disk-backed state for the Web Studio."""
 
@@ -92,34 +118,59 @@ class StudioState:
         model_dir: Path,
         output_dir: Path,
         backend_factory: Callable[[Path], Any] | None = None,
+        h3_model_dir: Path | None = None,
+        h3_backend_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.model_dir = Path(model_dir)
+        self.h3_model_dir = Path(
+            h3_model_dir or (Path.home() / ".veystrix-render" / "models" / "minimax-h3-image")
+        )
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.backend_factory = backend_factory or (lambda mdir: NemotronImageRunner(mdir))
+        self.h3_backend_factory = h3_backend_factory or (lambda mdir: MiniMaxH3Runner(mdir))
         self.jobs: dict[str, RenderJob] = {}
         self.lock = threading.Lock()
 
     def create_job(self, payload: dict[str, Any]) -> RenderJob:
+        model = str(payload.get("model", "nemotron"))
+        if model not in ("nemotron", "h3-image"):
+            raise ValueError(f"Unsupported model '{model}'")
+
         prompt = str(payload.get("prompt", "")).strip()
         if not prompt:
             raise ValueError("Prompt must not be empty")
+
         size_str = str(payload.get("size", "1024x1024"))
-        width, height = parse_resolution(size_str)
+        if model == "h3-image":
+            parts = size_str.lower().strip().split("x")
+            if len(parts) != 2:
+                raise ValueError(f"Invalid resolution '{size_str}'")
+            width, height = int(parts[0]), int(parts[1])
+            validate_h3_resolution(width, height)
+            rows_total = 50
+        else:
+            width, height = parse_resolution(size_str)
+            rows_total = height // 16
+
         seed = int(payload.get("seed", 42))
         temperature = float(payload.get("temperature", 0.9))
         live_preview = bool(payload.get("live_preview", False))
+        raw_refs = payload.get("reference_images") or []
+        ref_images = _decode_data_url_images(list(raw_refs)) if raw_refs else []
 
         job_id = uuid.uuid4().hex[:12]
         job = RenderJob(
             job_id=job_id,
+            model=model,
             prompt=prompt,
             width=width,
             height=height,
             seed=seed,
             temperature=temperature,
             live_preview=live_preview,
-            rows_total=height // 16,
+            reference_images=ref_images,
+            rows_total=rows_total,
         )
         with self.lock:
             self.jobs[job_id] = job
@@ -131,11 +182,13 @@ class StudioState:
     def _run_job(self, job: RenderJob) -> None:
         t0 = time.monotonic()
         job.status = "running"
+        job.phase = "starting"
         job.publish({"type": "status", **job.to_dict()})
 
         def _on_progress(prog: GenerationProgress) -> bool:
             if job.cancel_event.is_set():
                 return True
+            job.phase = prog.phase
             job.rows_done = prog.rows_done
             job.rows_total = prog.rows_total
             job.tokens_per_sec = prog.tokens_per_sec
@@ -149,16 +202,28 @@ class StudioState:
             return False
 
         try:
-            runner = self.backend_factory(self.model_dir)
-            png_bytes = runner.generate_image(
-                prompt=job.prompt,
-                width=job.width,
-                height=job.height,
-                seed=job.seed,
-                temperature=job.temperature,
-                live_preview=job.live_preview,
-                on_progress=_on_progress,
-            )
+            if job.model == "h3-image":
+                runner = self.h3_backend_factory(self.h3_model_dir)
+                png_bytes = runner.generate_image(
+                    prompt=job.prompt,
+                    width=job.width,
+                    height=job.height,
+                    seed=job.seed,
+                    on_progress=_on_progress,
+                    reference_images=job.reference_images or None,
+                )
+            else:
+                runner_ar = self.backend_factory(self.model_dir)
+                png_bytes = runner_ar.generate_image(
+                    prompt=job.prompt,
+                    width=job.width,
+                    height=job.height,
+                    seed=job.seed,
+                    temperature=job.temperature,
+                    live_preview=job.live_preview,
+                    on_progress=_on_progress,
+                )
+
             if job.cancel_event.is_set():
                 job.status = "cancelled"
             else:
@@ -169,13 +234,16 @@ class StudioState:
                 job.elapsed_sec = time.monotonic() - t0
                 job.rows_done = job.rows_total
                 job.status = "done"
+                job.phase = "done"
                 meta_path.write_text(json.dumps(job.to_dict(), indent=2), encoding="utf-8")
         except Exception as exc:
             job.elapsed_sec = time.monotonic() - t0
             if job.cancel_event.is_set():
                 job.status = "cancelled"
+                job.phase = "cancelled"
             else:
                 job.status = "error"
+                job.phase = "error"
                 job.error = str(exc)
 
         job.publish({"type": "done", **job.to_dict()})
@@ -250,6 +318,7 @@ class _StudioHandler(BaseHTTPRequestHandler):
 
         if path == "/api/status":
             st = inspect_model_status(state.model_dir)
+            h3_st = inspect_h3_status(state.h3_model_dir)
             self._send_json(
                 200,
                 {
@@ -260,6 +329,20 @@ class _StudioHandler(BaseHTTPRequestHandler):
                     "tokenizer_ready": st.tokenizer_ready,
                     "message": st.message,
                     "presets": list(RESOLUTION_PRESETS.keys()),
+                    "models": {
+                        "h3-image": {
+                            "label": "MiniMax-H3-Image (6-step DiT)",
+                            "ready": h3_st.ready,
+                            "message": h3_st.message,
+                            "license_badge": H3_COMMUNITY_LICENSE_NOTICE,
+                        },
+                        "nemotron": {
+                            "label": "Nemotron-Labs-Image-30B-A3B (AR-MoE)",
+                            "ready": st.weights_ready,
+                            "message": st.message,
+                            "license_badge": "NVIDIA Non-Commercial Research & Evaluation License",
+                        },
+                    },
                 },
             )
             return
@@ -378,12 +461,20 @@ def create_studio_server(
     model_dir: Path | None = None,
     output_dir: Path | None = None,
     backend_factory: Callable[[Path], Any] | None = None,
+    h3_model_dir: Path | None = None,
+    h3_backend_factory: Callable[[Path], Any] | None = None,
 ) -> StudioServer:
     """Create a loopback StudioServer with automatic open-port fallback."""
     chosen_port = _bind_loopback_port(port)
     mdir = model_dir or Path.home() / ".veystrix-render" / "models" / "nemotron-image-30b-g64"
     odir = output_dir or Path.cwd() / "outputs"
-    state = StudioState(model_dir=mdir, output_dir=odir, backend_factory=backend_factory)
+    state = StudioState(
+        model_dir=mdir,
+        output_dir=odir,
+        backend_factory=backend_factory,
+        h3_model_dir=h3_model_dir,
+        h3_backend_factory=h3_backend_factory,
+    )
     return StudioServer(("127.0.0.1", chosen_port), state)
 
 

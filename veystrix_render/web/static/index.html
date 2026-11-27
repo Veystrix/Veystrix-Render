@@ -14,6 +14,7 @@
       --accent: #4f8cff;
       --danger: #f85149;
       --ok: #3fb950;
+      --warn: #d29922;
     }
     * { box-sizing: border-box; }
     body {
@@ -45,7 +46,7 @@
       margin: 24px auto;
       padding: 0 20px;
       display: grid;
-      grid-template-columns: 360px 1fr;
+      grid-template-columns: 380px 1fr;
       gap: 20px;
     }
     .card {
@@ -55,7 +56,7 @@
       padding: 16px;
     }
     label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
-    textarea, select, input[type="number"] {
+    textarea, select, input[type="number"], input[type="file"] {
       width: 100%;
       background: var(--bg);
       color: var(--text);
@@ -67,6 +68,15 @@
     textarea { min-height: 96px; resize: vertical; }
     .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .toggle { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
+    .license-badge {
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(210, 153, 34, 0.08);
+      border: 1px solid rgba(210, 153, 34, 0.35);
+      color: var(--warn);
+      font-size: 11px;
+    }
     .actions { display: flex; gap: 10px; margin-top: 16px; }
     button {
       flex: 1;
@@ -125,6 +135,13 @@
 
   <main>
     <section class="card">
+      <label for="model">Model</label>
+      <select id="model">
+        <option value="h3-image">MiniMax-H3-Image (6-step DiT)</option>
+        <option value="nemotron">Nemotron-Labs-Image-30B-A3B (AR-MoE)</option>
+      </select>
+      <div id="license-badge" class="license-badge"></div>
+
       <label for="prompt">Prompt</label>
       <textarea id="prompt" placeholder="Describe the image to generate locally..."></textarea>
 
@@ -134,20 +151,26 @@
         <option value="1184x880">1184x880 (Landscape 4:3)</option>
         <option value="1248x832">1248x832 (Landscape 3:2)</option>
         <option value="880x1184">880x1184 (Portrait 3:4)</option>
+        <option value="2048x2048">2048x2048 (2K Square, H3)</option>
       </select>
+
+      <div id="ref-wrap">
+        <label for="ref-files">Reference Images (up to 16, H3-Image)</label>
+        <input id="ref-files" type="file" accept="image/*" multiple />
+      </div>
 
       <div class="row">
         <div>
           <label for="seed">Seed</label>
           <input id="seed" type="number" value="42" />
         </div>
-        <div>
+        <div id="temp-wrap">
           <label for="temperature">Temperature</label>
           <input id="temperature" type="number" step="0.05" min="0" max="2" value="0.9" />
         </div>
       </div>
 
-      <label class="toggle">
+      <label id="preview-wrap" class="toggle">
         <input id="live-preview" type="checkbox" />
         <span>Live progressive preview (reserves ~0.65 GiB)</span>
       </label>
@@ -161,9 +184,9 @@
     <section class="card">
       <div class="metrics">
         <span id="m-status">Idle</span>
-        <span id="m-rows">Row 0 / 64</span>
-        <span id="m-tps">0.0 tok/s</span>
-        <span id="m-ram">Pool 0.0 MB</span>
+        <span id="m-rows">Layer/Row 0 / 50</span>
+        <span id="m-elapsed">0.0s</span>
+        <span id="m-ram">RAM 0.0 MB</span>
       </div>
       <div class="preview-box" id="preview-box">
         <span style="color: var(--muted); font-size: 13px;">Rendered image will appear here</span>
@@ -176,13 +199,30 @@
   <script>
     let activeJobId = null;
     let activeEs = null;
+    let modelMeta = {};
+
+    function syncModelUI() {
+      const m = document.getElementById("model").value;
+      const isH3 = m === "h3-image";
+      document.getElementById("ref-wrap").style.display = isH3 ? "block" : "none";
+      document.getElementById("temp-wrap").style.display = isH3 ? "none" : "block";
+      document.getElementById("preview-wrap").style.display = isH3 ? "none" : "flex";
+
+      const info = modelMeta[m];
+      const badge = document.getElementById("license-badge");
+      const pill = document.getElementById("model-status");
+      if (info) {
+        badge.textContent = info.license_badge || "";
+        pill.textContent = info.ready ? `${info.label} Ready` : info.message;
+        pill.className = "status-pill" + (info.ready ? " ready" : "");
+      }
+    }
 
     async function refreshStatus() {
       const res = await fetch("/api/status");
       const data = await res.json();
-      const pill = document.getElementById("model-status");
-      pill.textContent = data.weights_ready ? "Model Ready" : data.message;
-      pill.className = "status-pill" + (data.weights_ready ? " ready" : "");
+      modelMeta = data.models || {};
+      syncModelUI();
     }
 
     async function refreshGallery() {
@@ -196,7 +236,7 @@
         div.innerHTML = `
           <img src="${item.image_url}" alt="render" />
           <div class="gal-meta">
-            <div>Seed ${item.seed} · ${item.elapsed_sec}s</div>
+            <div>${item.model} · Seed ${item.seed} · ${item.elapsed_sec}s</div>
             <div style="margin-top:4px;">
               <a href="${item.permalink}">Permalink</a>
               <a href="${item.image_url}" download="${item.job_id}.png">Download PNG</a>
@@ -208,10 +248,10 @@
     }
 
     function updateMetrics(d) {
-      document.getElementById("m-status").textContent = d.error ? `Error: ${d.error}` : d.status;
-      document.getElementById("m-rows").textContent = `Row ${d.rows_done} / ${d.rows_total}`;
-      document.getElementById("m-tps").textContent = `${d.tokens_per_sec} tok/s`;
-      document.getElementById("m-ram").textContent = `Pool ${d.pool_resident_mb} MB`;
+      document.getElementById("m-status").textContent = d.error ? `Error: ${d.error}` : (d.phase || d.status);
+      document.getElementById("m-rows").textContent = `Progress ${d.rows_done} / ${d.rows_total}`;
+      document.getElementById("m-elapsed").textContent = `${d.elapsed_sec}s`;
+      document.getElementById("m-ram").textContent = `RAM ${d.pool_resident_mb} MB`;
       if (d.preview_b64) {
         document.getElementById("preview-box").innerHTML =
           `<img src="data:image/png;base64,${d.preview_b64}" alt="preview" />`;
@@ -237,13 +277,29 @@
       };
     }
 
+    async function readReferenceFiles() {
+      const files = Array.from(document.getElementById("ref-files").files || []).slice(0, 16);
+      const reads = files.map((file) => new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(fr.result);
+        fr.onerror = reject;
+        fr.readAsDataURL(file);
+      }));
+      return Promise.all(reads);
+    }
+
+    document.getElementById("model").onchange = syncModelUI;
+
     document.getElementById("btn-generate").onclick = async () => {
+      const refs = await readReferenceFiles();
       const payload = {
+        model: document.getElementById("model").value,
         prompt: document.getElementById("prompt").value,
         size: document.getElementById("size").value,
         seed: Number(document.getElementById("seed").value),
         temperature: Number(document.getElementById("temperature").value),
         live_preview: document.getElementById("live-preview").checked,
+        reference_images: refs,
       };
       const res = await fetch("/api/generate", {
         method: "POST",
