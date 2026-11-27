@@ -9,9 +9,9 @@ from pathlib import Path
 
 from veystrix_render.backends.ar_image.prompt_grid import (
     DEFAULT_MAX_TOKENS,
-    IMG_END_TOKEN,
-    IMG_START_TOKEN,
-    VIS_ROW_TOKEN,
+    IMG_END_ID,
+    IMG_START_ID,
+    VIS_ROW_ID,
     VISUAL_VOCAB_SIZE,
     VISUAL_VOCAB_START,
     build_generation_prompt,
@@ -135,11 +135,12 @@ class NemotronImageRunner:
         tokenizer = Tokenizer.from_file(str(self.model_dir / "tokenizer.json"))
         formatted = build_generation_prompt(prompt, width=width, height=height, enable_thinking=False)
         enc = tokenizer.encode(formatted)
+        # Replace trailing <|img_start|> text if virtual token is not in base tokenizer.json.
         prompt_ids = list(enc.ids)
 
-        img_start_id = tokenizer.token_to_id(IMG_START_TOKEN) or VISUAL_VOCAB_START - 3
-        vis_row_id = tokenizer.token_to_id(VIS_ROW_TOKEN) or VISUAL_VOCAB_START - 2
-        img_end_id = tokenizer.token_to_id(IMG_END_TOKEN) or VISUAL_VOCAB_START - 1
+        img_start_id = IMG_START_ID
+        vis_row_id = VIS_ROW_ID
+        img_end_id = IMG_END_ID
 
         dylib_path = find_dylib()
         if dylib_path is None:

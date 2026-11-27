@@ -8,7 +8,7 @@ from pathlib import Path
 from veystrix_render import __version__
 from veystrix_render.backends.ar_image.prompt_grid import parse_resolution
 from veystrix_render.backends.ar_image.runner import NemotronImageRunner
-from veystrix_render.convert import convert_checkpoint
+from veystrix_render.convert import convert_checkpoint, stream_download_and_convert
 from veystrix_render.web.server import start_web_studio
 
 DEFAULT_REPO_ID = "nvidia/Nemotron-Labs-Image-30B-A3B"
@@ -27,7 +27,14 @@ def _cmd_download(args: argparse.Namespace) -> int:
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
-    summary = convert_checkpoint(Path(args.src), Path(args.dst))
+    if args.stream:
+        summary = stream_download_and_convert(
+            repo_id=DEFAULT_REPO_ID,
+            dst_dir=Path(args.dst),
+            raw_dir=Path(args.src),
+        )
+    else:
+        summary = convert_checkpoint(Path(args.src), Path(args.dst))
     print(
         f"Converted into {summary.output_dir}: "
         f"{summary.routed_4bit_tensors} routed Q4-G64, "
@@ -89,6 +96,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv = sub.add_parser("convert", help="Pack group-64 4-bit/8-bit/bf16 SSD shards.")
     p_conv.add_argument("src", type=Path, help="Source Hugging Face checkpoint directory.")
     p_conv.add_argument("dst", type=Path, help="Destination SSD-streamed directory.")
+    p_conv.add_argument("--stream", action="store_true", help="Stream-download and convert shard by shard.")
     p_conv.set_defaults(func=_cmd_convert)
 
     p_gen = sub.add_parser("generate", help="Generate an image from a text prompt.")

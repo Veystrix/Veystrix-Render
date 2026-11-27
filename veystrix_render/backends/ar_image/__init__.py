@@ -3,10 +3,13 @@
 from veystrix_render.backends.ar_image.lm_head_slice import VisualLMHeadSlicer
 from veystrix_render.backends.ar_image.prompt_grid import (
     DEFAULT_MAX_TOKENS,
+    IMG_END_ID,
     IMG_END_TOKEN,
+    IMG_START_ID,
     IMG_START_TOKEN,
     RESOLUTION_PRESETS,
     SYSTEM_PROMPT,
+    VIS_ROW_ID,
     VIS_ROW_TOKEN,
     VISUAL_VOCAB_SIZE,
     VISUAL_VOCAB_START,

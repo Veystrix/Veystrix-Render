@@ -5,6 +5,7 @@
 #include <mlx/mlx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <filesystem>
 #include <random>
@@ -77,7 +78,8 @@ class ShardRegistry {
   explicit ShardRegistry(const fs::path& dir) {
     std::vector<fs::path> paths;
     for (const auto& entry : fs::directory_iterator(dir)) {
-      if (entry.path().extension() == ".safetensors") {
+      if (entry.path().extension() == ".safetensors" &&
+          entry.path().filename() != "decoder.safetensors") {
         paths.push_back(entry.path());
       }
     }
@@ -101,7 +103,6 @@ class ShardRegistry {
       throw std::runtime_error("Missing required tensor: " + key);
     }
     mx::array arr = it->second->load_tensor(key);
-    // Converted bf16 tensors stored as uint16 view are reinterpreted back to bfloat16.
     if (arr.dtype() == mx::uint16) {
       arr = mx::view(arr, mx::bfloat16);
     }
@@ -130,6 +131,13 @@ class ShardRegistry {
   std::unordered_map<std::string, const SafetensorsShard*> key_to_shard_;
 };
 
+mx::array copy_from_buf(const uint8_t* src, const mx::Shape& shape, mx::Dtype dtype) {
+  mx::array arr = mx::zeros(shape, dtype);
+  mx::eval(arr);
+  std::memcpy(arr.data<void>(), src, arr.nbytes());
+  return arr;
+}
+
 }  // namespace
 
 struct NemotronHEngine::Impl {
@@ -150,7 +158,6 @@ struct NemotronHEngine::Impl {
       throw std::runtime_error("model_dir does not exist");
     }
 
-    // Reserve ~0.65 GiB headroom in live-preview mode so l24sq_vit fits under 11.8 GB.
     constexpr uint64_t kLivePreviewReserveBytes = 700ULL * 1024ULL * 1024ULL;
     uint64_t effective_pool_bytes = cfg.pool_bytes > 0
                                         ? cfg.pool_bytes
@@ -159,28 +166,27 @@ struct NemotronHEngine::Impl {
       effective_pool_bytes -= kLivePreviewReserveBytes;
     }
 
-    constexpr int64_t kDefaultExpertRecordBytes = 256LL * 1024LL;
     int num_slots = static_cast<int>(
-        std::max<uint64_t>(64, effective_pool_bytes / kDefaultExpertRecordBytes));
+        std::max<uint64_t>(64, effective_pool_bytes / kNemotronExpertRecordBytes));
 
     std::string model_dir_str(cfg.model_dir);
     pool = std::make_unique<S3FifoPool>(
         num_slots,
-        kDefaultExpertRecordBytes,
+        kNemotronExpertRecordBytes,
         [model_dir_str](int layer, int expert) -> S3FifoPool::Record {
           std::string shard = (fs::path(model_dir_str) /
                                ("experts_layer_" + std::to_string(layer) + ".bin"))
                                   .string();
           return S3FifoPool::Record{
               shard,
-              static_cast<int64_t>(expert) * kDefaultExpertRecordBytes,
-              kDefaultExpertRecordBytes,
+              static_cast<int64_t>(expert) * kNemotronExpertRecordBytes,
+              kNemotronExpertRecordBytes,
           };
         },
         cfg.nocache != 0);
 
     const int vis_count = cfg.visual_vocab_count > 0 ? cfg.visual_vocab_count : 196560;
-    const int vis_start = cfg.visual_vocab_start > 0 ? cfg.visual_vocab_start : 131072;
+    const int vis_start = cfg.visual_vocab_start > 0 ? cfg.visual_vocab_start : 131075;
     visual_row_map.reserve(static_cast<size_t>(vis_count + 2));
     for (int i = 0; i < vis_count; ++i) {
       visual_row_map.push_back(vis_start + i);
@@ -189,18 +195,24 @@ struct NemotronHEngine::Impl {
     if (cfg.visual_end_id >= 0) visual_row_map.push_back(cfg.visual_end_id);
 
     ShardRegistry reg{fs::path(cfg.model_dir)};
-    if (!reg.empty() && reg.has("model.embed_tokens.weight")) {
+    if (!reg.empty() &&
+        (reg.has("backbone.embeddings.weight") || reg.has("model.embed_tokens.weight"))) {
       load_from_registry(reg);
     }
   }
 
   void load_from_registry(const ShardRegistry& reg) {
-    embed_tokens = reg.load("model.embed_tokens.weight");
-    final_norm = reg.load("model.norm.weight");
+    const std::string root = reg.has("backbone.embeddings.weight") ? "backbone" : "model";
+    embed_tokens = reg.has(root + ".embeddings.weight")
+                       ? reg.load(root + ".embeddings.weight")
+                       : reg.load(root + ".embed_tokens.weight");
+    final_norm = reg.has(root + ".norm_f.weight")
+                     ? reg.load(root + ".norm_f.weight")
+                     : reg.load(root + ".norm.weight");
     lm_head_full = reg.has("lm_head.weight") ? reg.load("lm_head.weight") : embed_tokens;
 
     const int vis_count = cfg.visual_vocab_count > 0 ? cfg.visual_vocab_count : 196560;
-    const int vis_start = cfg.visual_vocab_start > 0 ? cfg.visual_vocab_start : 131072;
+    const int vis_start = cfg.visual_vocab_start > 0 ? cfg.visual_vocab_start : 131075;
     if (vis_start + vis_count <= lm_head_full.shape(0)) {
       std::vector<mx::array> parts;
       parts.push_back(mx::slice(
@@ -231,8 +243,9 @@ struct NemotronHEngine::Impl {
 
     for (int i = 0; i < n_layers; ++i) {
       const char kind = kNemotronHPattern[i];
-      const std::string p = "model.layers." + std::to_string(i);
+      const std::string p = root + ".layers." + std::to_string(i);
       HybridLayer layer;
+      layer.index = i;
       layer.kind = kind;
       layer.input_norm = reg.load(p + ".norm.weight");
 
@@ -257,25 +270,35 @@ struct NemotronHEngine::Impl {
         aw.o_proj = reg.load_linear(p + ".mixer.o_proj", 64, 8);
         layer.attn = std::move(aw);
       } else if (kind == 'E') {
-        QPacked up(
-            reg.load(p + ".mixer.experts.up_proj.weight.packed"),
-            reg.load(p + ".mixer.experts.up_proj.weight.scales"),
-            reg.load(p + ".mixer.experts.up_proj.weight.biases"),
-            spec.routed_group_size,
-            spec.routed_bits);
-        QPacked down(
-            reg.load(p + ".mixer.experts.down_proj.weight.packed"),
-            reg.load(p + ".mixer.experts.down_proj.weight.scales"),
-            reg.load(p + ".mixer.experts.down_proj.weight.biases"),
-            spec.routed_group_size,
-            spec.routed_bits);
-        layer.moe = MoeLayerWeights{
-            reg.load_linear(p + ".mixer.gate", 64, 8),
-            std::move(up),
-            std::move(down),
-            reg.load_linear(p + ".mixer.shared_experts.up_proj", 64, 8),
-            reg.load_linear(p + ".mixer.shared_experts.down_proj", 64, 8),
-        };
+        MoeLayerWeights mw;
+        mw.gate = reg.load_linear(p + ".mixer.gate", 64, 8);
+        if (reg.has(p + ".mixer.gate.e_score_correction_bias")) {
+          mw.e_score_correction_bias =
+              reg.load(p + ".mixer.gate.e_score_correction_bias");
+        }
+        mw.shared_up = reg.load_linear(p + ".mixer.shared_experts.up_proj", 64, 8);
+        mw.shared_down = reg.load_linear(p + ".mixer.shared_experts.down_proj", 64, 8);
+
+        fs::path bin_path = fs::path(cfg.model_dir) / ("experts_layer_" + std::to_string(i) + ".bin");
+        if (fs::exists(bin_path)) {
+          mw.streamed = true;
+        } else if (reg.has(p + ".mixer.experts.up_proj.weight.packed")) {
+          mw.resident_up.emplace(
+              reg.load(p + ".mixer.experts.up_proj.weight.packed"),
+              reg.load(p + ".mixer.experts.up_proj.weight.scales"),
+              reg.load(p + ".mixer.experts.up_proj.weight.biases"),
+              spec.routed_group_size,
+              spec.routed_bits);
+          mw.resident_down.emplace(
+              reg.load(p + ".mixer.experts.down_proj.weight.packed"),
+              reg.load(p + ".mixer.experts.down_proj.weight.scales"),
+              reg.load(p + ".mixer.experts.down_proj.weight.biases"),
+              spec.routed_group_size,
+              spec.routed_bits);
+        } else {
+          throw std::runtime_error("Missing routed experts for layer " + std::to_string(i));
+        }
+        layer.moe = std::move(mw);
       }
       layers.push_back(std::move(layer));
     }
@@ -283,10 +306,79 @@ struct NemotronHEngine::Impl {
     weights_loaded = true;
   }
 
+  mx::array run_streamed_moe(const HybridLayer& layer,
+                             const mx::array& flat,
+                             const mx::array& route,
+                             const mx::array& scores) {
+    mx::eval(route, scores);
+    const int T = route.shape(0);
+    const int K = route.shape(1);
+    const int32_t* r_ptr = route.data<int32_t>();
+
+    // Deduplicate active experts for this layer and remap route indices to 0..U-1.
+    std::vector<int32_t> unique_experts;
+    std::unordered_map<int32_t, int32_t> local_id;
+    std::vector<int32_t> remapped(static_cast<size_t>(T * K));
+    for (int i = 0; i < T * K; ++i) {
+      int32_t e = r_ptr[i];
+      auto it = local_id.find(e);
+      if (it == local_id.end()) {
+        int32_t idx = static_cast<int32_t>(unique_experts.size());
+        unique_experts.push_back(e);
+        local_id.emplace(e, idx);
+        remapped[static_cast<size_t>(i)] = idx;
+      } else {
+        remapped[static_cast<size_t>(i)] = it->second;
+      }
+    }
+
+    const int H = spec.hidden_size;
+    const int I = spec.moe_intermediate_size;
+    const int up_w_cols = H * spec.routed_bits / 32;
+    const int up_s_cols = H / spec.routed_group_size;
+    const int dn_w_cols = I * spec.routed_bits / 32;
+    const int dn_s_cols = I / spec.routed_group_size;
+
+    const size_t up_w_bytes = static_cast<size_t>(I) * up_w_cols * 4;
+    const size_t up_s_bytes = static_cast<size_t>(I) * up_s_cols * 2;
+    const size_t dn_w_bytes = static_cast<size_t>(H) * dn_w_cols * 4;
+    const size_t dn_s_bytes = static_cast<size_t>(H) * dn_s_cols * 2;
+
+    std::vector<mx::array> up_w_list, up_s_list, up_b_list;
+    std::vector<mx::array> dn_w_list, dn_s_list, dn_b_list;
+    up_w_list.reserve(unique_experts.size());
+
+    for (int32_t exp_id : unique_experts) {
+      int slot = pool->acquire(layer.index, exp_id);
+      const uint8_t* p = pool->slot_data(slot);
+      up_w_list.push_back(copy_from_buf(p, {I, up_w_cols}, mx::uint32));
+      p += up_w_bytes;
+      up_s_list.push_back(copy_from_buf(p, {I, up_s_cols}, mx::float16));
+      p += up_s_bytes;
+      up_b_list.push_back(copy_from_buf(p, {I, up_s_cols}, mx::float16));
+      p += up_s_bytes;
+      dn_w_list.push_back(copy_from_buf(p, {H, dn_w_cols}, mx::uint32));
+      p += dn_w_bytes;
+      dn_s_list.push_back(copy_from_buf(p, {H, dn_s_cols}, mx::float16));
+      p += dn_s_bytes;
+      dn_b_list.push_back(copy_from_buf(p, {H, dn_s_cols}, mx::float16));
+    }
+
+    QPacked up_k(mx::stack(up_w_list, 0), mx::stack(up_s_list, 0), mx::stack(up_b_list, 0),
+                 spec.routed_group_size, spec.routed_bits);
+    QPacked dn_k(mx::stack(dn_w_list, 0), mx::stack(dn_s_list, 0), mx::stack(dn_b_list, 0),
+                 spec.routed_group_size, spec.routed_bits);
+    mx::array local_route(remapped.data(), mx::Shape{T, K}, mx::int32);
+
+    return (T * K >= 64)
+               ? moe_block_relu2_sorted(flat, local_route, scores, up_k, dn_k)
+               : moe_block_relu2(flat, local_route, scores, up_k, dn_k);
+  }
+
   mx::array forward_step(const mx::array& token_ids,
                          std::vector<MambaCacheState>& mamba_caches,
                          std::vector<NemoInt8Cache>& attn_caches) {
-    mx::array h = mx::take(embed_tokens, token_ids, 0);  // [1, S, hidden]
+    mx::array h = mx::take(embed_tokens, token_ids, 0);
     MambaConfig mcfg;
     mcfg.hidden_size = spec.hidden_size;
     mcfg.num_heads = spec.mamba_num_heads;
@@ -328,14 +420,22 @@ struct NemotronHEngine::Impl {
         const int S = normed.shape(1);
         mx::array flat = mx::reshape(normed, mx::Shape{B * S, spec.hidden_size});
         mx::array gate_logits = linear(flat, layer.moe->gate);
+        if (layer.moe->e_score_correction_bias) {
+          gate_logits = gate_logits + *layer.moe->e_score_correction_bias;
+        }
         RouterOutput r = router(gate_logits, spec.top_k);
-        mx::array routed = (B * S * spec.top_k >= 64)
-                               ? moe_block_relu2_sorted(
-                                     flat, r.indices, r.scores,
-                                     layer.moe->routed_up, layer.moe->routed_down)
-                               : moe_block_relu2(
-                                     flat, r.indices, r.scores,
-                                     layer.moe->routed_up, layer.moe->routed_down);
+        mx::array scaled_scores = r.scores * spec.routed_scaling_factor;
+
+        mx::array routed =
+            layer.moe->streamed
+                ? run_streamed_moe(layer, flat, r.indices, scaled_scores)
+                : ((B * S * spec.top_k >= 64)
+                       ? moe_block_relu2_sorted(
+                             flat, r.indices, scaled_scores,
+                             *layer.moe->resident_up, *layer.moe->resident_down)
+                       : moe_block_relu2(
+                             flat, r.indices, scaled_scores,
+                             *layer.moe->resident_up, *layer.moe->resident_down));
         mx::array shared = shared_expert_relu2(
             flat, layer.moe->shared_up, layer.moe->shared_down);
         out = mx::reshape(routed + shared, mx::Shape{B, S, spec.hidden_size});
@@ -366,7 +466,7 @@ int NemotronHEngine::generate(const int32_t* prompt_tokens,
   if (!impl_->weights_loaded) {
     throw std::runtime_error(
         "Converted Nemotron-H shard weights not loaded in model_dir; "
-        "run `veystrix-render download` and `veystrix-render convert` first.");
+        "run `veystrix-render convert --stream` first.");
   }
 
   std::mt19937_64 rng(params.seed);

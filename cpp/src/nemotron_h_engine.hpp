@@ -18,10 +18,15 @@ namespace mx = mlx::core;
 
 namespace veystrix_render {
 
-// 52-layer hybrid pattern for Nemotron-Labs-Image-30B-A3B:
-// M = Mamba-2 SSM, E = Sparse MoE (128 routed top-6 relu2 + 1 shared), * = GQA Attention.
 inline constexpr const char* kNemotronHPattern =
     "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME";
+
+// Exact fixed-stride byte size of one Q4 G64 routed expert (up_proj + down_proj).
+inline constexpr int64_t kNemotronExpertRecordBytes =
+    (1856LL * (2688LL * 4LL / 32LL) * 4LL) +
+    (1856LL * (2688LL / 64LL) * 2LL * 2LL) +
+    (2688LL * (1856LL * 4LL / 32LL) * 4LL) +
+    (2688LL * (1856LL / 64LL) * 2LL * 2LL);
 
 struct NemotronHModelSpec {
   int hidden_size = 2688;
@@ -42,19 +47,23 @@ struct NemotronHModelSpec {
   int routed_bits = 4;
   int routed_group_size = 64;
   int shared_bits = 8;
+  float routed_scaling_factor = 2.5f;
   int vocab_size = 327680;
   float rms_norm_eps = 1e-5f;
 };
 
 struct MoeLayerWeights {
-  Linear gate;  // router [num_routed_experts, hidden_size]
-  QPacked routed_up;
-  QPacked routed_down;
+  Linear gate;
+  std::optional<mx::array> e_score_correction_bias;
+  std::optional<QPacked> resident_up;
+  std::optional<QPacked> resident_down;
   Linear shared_up;
   Linear shared_down;
+  bool streamed = false;
 };
 
 struct HybridLayer {
+  int index = 0;
   char kind = 'M';  // 'M' | 'E' | '*'
   mx::array input_norm = mx::zeros({1}, mx::bfloat16);
   std::optional<MambaWeights> mamba;
