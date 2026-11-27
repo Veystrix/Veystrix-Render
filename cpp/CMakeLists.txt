@@ -8,10 +8,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-# Locate MLX from active venv or user-provided MLX_ROOT.
 if(NOT DEFINED MLX_ROOT)
   execute_process(
-    COMMAND python3 -c "import mlx, pathlib; print(pathlib.Path(mlx.__file__).parent)"
+    COMMAND python3 -c "import mlx.core, pathlib; print(pathlib.Path(mlx.core.__file__).parent)"
     OUTPUT_VARIABLE _PY_MLX_ROOT
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET
@@ -39,8 +38,21 @@ target_include_directories(vr_io PUBLIC
 set_source_files_properties(src/native_read.c PROPERTIES LANGUAGE C)
 
 if(MLX_FOUND)
-  add_library(veystrix_render_c SHARED
+  add_library(vr_kernels STATIC
+    src/ops.cpp
+    src/mamba_kernel.cpp
+    src/nemo_attention.cpp
+    src/safetensors_reader.cpp
     src/nemotron_h_engine.cpp
+  )
+  target_include_directories(vr_kernels PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+    ${MLX_INCLUDE_DIRS}
+  )
+  target_link_libraries(vr_kernels PUBLIC vr_io mlx)
+
+  add_library(veystrix_render_c SHARED
     src/c_api.cpp
   )
   target_include_directories(veystrix_render_c PUBLIC
@@ -48,10 +60,17 @@ if(MLX_FOUND)
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${MLX_INCLUDE_DIRS}
   )
-  target_link_libraries(veystrix_render_c PRIVATE vr_io mlx)
+  target_link_libraries(veystrix_render_c PRIVATE vr_kernels)
   set_target_properties(veystrix_render_c PROPERTIES
     CXX_VISIBILITY_PRESET hidden
     VISIBILITY_INLINES_HIDDEN ON
+    BUILD_RPATH "${MLX_ROOT}/lib"
+    INSTALL_RPATH "${MLX_ROOT}/lib"
+  )
+
+  add_executable(test_kernels tests/test_kernels.cpp)
+  target_link_libraries(test_kernels PRIVATE vr_kernels)
+  set_target_properties(test_kernels PROPERTIES
     BUILD_RPATH "${MLX_ROOT}/lib"
     INSTALL_RPATH "${MLX_ROOT}/lib"
   )

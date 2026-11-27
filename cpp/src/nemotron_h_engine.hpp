@@ -1,5 +1,8 @@
 #pragma once
 
+#include "mamba_kernel.hpp"
+#include "nemo_attention.hpp"
+#include "ops.hpp"
 #include "s3fifo_pool.hpp"
 #include "veystrix_render_c.h"
 
@@ -7,6 +10,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -40,6 +44,22 @@ struct NemotronHModelSpec {
   int shared_bits = 8;
   int vocab_size = 327680;
   float rms_norm_eps = 1e-5f;
+};
+
+struct MoeLayerWeights {
+  Linear gate;  // router [num_routed_experts, hidden_size]
+  QPacked routed_up;
+  QPacked routed_down;
+  Linear shared_up;
+  Linear shared_down;
+};
+
+struct HybridLayer {
+  char kind = 'M';  // 'M' | 'E' | '*'
+  mx::array input_norm = mx::zeros({1}, mx::bfloat16);
+  std::optional<MambaWeights> mamba;
+  std::optional<NemoAttentionWeights> attn;
+  std::optional<MoeLayerWeights> moe;
 };
 
 class NemotronHEngine {
