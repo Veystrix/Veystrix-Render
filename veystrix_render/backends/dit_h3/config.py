@@ -89,3 +89,20 @@ def validate_h3_resolution(width: int, height: int) -> None:
         raise ValueError(f"H3-Image dimensions must be multiples of 32, got {width}x{height}")
     if width > 4096 or height > 4096 or (width * height) > (4096 * 4096):
         raise ValueError(f"H3-Image supports up to 4096x4096 (16MP), got {width}x{height}")
+
+
+def resolve_h3_auto_size(ref_image: Path | Any, target_area: int = 1024 * 1024) -> tuple[int, int]:
+    """Compute (width, height) multiples of 32 matching reference image aspect ratio."""
+    import math
+    from PIL import Image
+
+    img = ref_image if isinstance(ref_image, Image.Image) else Image.open(ref_image)
+    w0, h0 = img.size
+    if w0 <= 0 or h0 <= 0:
+        return 1024, 1024
+    aspect = float(w0) / float(h0)
+    w = int(round(math.sqrt(target_area * aspect) / 32.0)) * 32
+    h = int(round(math.sqrt(target_area / aspect) / 32.0)) * 32
+    w = max(64, min(4096, w))
+    h = max(64, min(4096, h))
+    return w, h

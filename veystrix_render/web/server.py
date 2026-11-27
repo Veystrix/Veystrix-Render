@@ -32,6 +32,7 @@ from veystrix_render.backends.ar_image.runner import (
 from veystrix_render.backends.base import GenerationProgress
 from veystrix_render.backends.dit_h3.config import (
     H3_COMMUNITY_LICENSE_NOTICE,
+    resolve_h3_auto_size,
     validate_h3_resolution,
 )
 from veystrix_render.backends.dit_h3.runner import (
@@ -122,9 +123,11 @@ class StudioState:
         h3_backend_factory: Callable[[Path], Any] | None = None,
     ) -> None:
         self.model_dir = Path(model_dir)
-        self.h3_model_dir = Path(
-            h3_model_dir or (Path.home() / ".veystrix-render" / "models" / "minimax-h3-image")
+        local_bf16 = Path.home() / "models" / "MiniMax-H3-Image-MLX-bf16"
+        default_h3 = local_bf16 if local_bf16.exists() else (
+            Path.home() / ".veystrix-render" / "models" / "minimax-h3-image"
         )
+        self.h3_model_dir = Path(h3_model_dir or default_h3)
         self.output_dir = Path(output_dir)
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.backend_factory = backend_factory or (lambda mdir: NemotronImageRunner(mdir))
@@ -133,7 +136,7 @@ class StudioState:
         self.lock = threading.Lock()
 
     def create_job(self, payload: dict[str, Any]) -> RenderJob:
-        model = str(payload.get("model", "nemotron"))
+        model = str(payload.get("model", "h3-image"))
         if model not in ("nemotron", "h3-image"):
             raise ValueError(f"Unsupported model '{model}'")
 
@@ -141,12 +144,20 @@ class StudioState:
         if not prompt:
             raise ValueError("Prompt must not be empty")
 
+        raw_refs = payload.get("reference_images") or []
+        ref_images = _decode_data_url_images(list(raw_refs)) if raw_refs else []
+
         size_str = str(payload.get("size", "1024x1024"))
         if model == "h3-image":
-            parts = size_str.lower().strip().split("x")
-            if len(parts) != 2:
-                raise ValueError(f"Invalid resolution '{size_str}'")
-            width, height = int(parts[0]), int(parts[1])
+            if size_str.lower().strip() == "auto":
+                if not ref_images:
+                    raise ValueError("'auto' resolution requires at least one reference image")
+                width, height = resolve_h3_auto_size(ref_images[0])
+            else:
+                parts = size_str.lower().strip().split("x")
+                if len(parts) != 2:
+                    raise ValueError(f"Invalid resolution '{size_str}'")
+                width, height = int(parts[0]), int(parts[1])
             validate_h3_resolution(width, height)
             rows_total = 50
         else:
@@ -156,8 +167,6 @@ class StudioState:
         seed = int(payload.get("seed", 42))
         temperature = float(payload.get("temperature", 0.9))
         live_preview = bool(payload.get("live_preview", False))
-        raw_refs = payload.get("reference_images") or []
-        ref_images = _decode_data_url_images(list(raw_refs)) if raw_refs else []
 
         job_id = uuid.uuid4().hex[:12]
         job = RenderJob(
@@ -483,9 +492,15 @@ def start_web_studio(
     open_browser: bool = True,
     model_dir: Path | None = None,
     output_dir: Path | None = None,
+    h3_model_dir: Path | None = None,
 ) -> None:
     """Start the local Web Studio, print its URL, and open/redirect in the default browser."""
-    server = create_studio_server(port=port, model_dir=model_dir, output_dir=output_dir)
+    server = create_studio_server(
+        port=port,
+        model_dir=model_dir,
+        output_dir=output_dir,
+        h3_model_dir=h3_model_dir,
+    )
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
     print(f"Veystrix-Render Studio v{__version__} listening on {url}")

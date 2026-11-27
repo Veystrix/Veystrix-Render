@@ -88,7 +88,7 @@ def test_web_redirects_sse_and_gallery(tmp_path: Path) -> None:
         # 4. POST /api/generate -> SSE -> gallery & PNG download
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/generate",
-            data=json.dumps({"prompt": "test mountain", "size": "1024x1024", "seed": 7}).encode("utf-8"),
+            data=json.dumps({"model": "nemotron", "prompt": "test mountain", "size": "1024x1024", "seed": 7}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )

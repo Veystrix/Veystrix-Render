@@ -148,15 +148,23 @@
       <label for="size">Resolution</label>
       <select id="size">
         <option value="1024x1024">1024x1024 (Square)</option>
-        <option value="1184x880">1184x880 (Landscape 4:3)</option>
-        <option value="1248x832">1248x832 (Landscape 3:2)</option>
-        <option value="880x1184">880x1184 (Portrait 3:4)</option>
+        <option value="1536x1024">1536x1024 (Landscape 3:2, H3)</option>
+        <option value="1024x1536">1024x1536 (Portrait 2:3, H3)</option>
         <option value="2048x2048">2048x2048 (2K Square, H3)</option>
+        <option value="4096x4096">4096x4096 (4K 16MP, H3)</option>
+        <option value="auto">auto (Match &lt;Picture 1&gt; aspect, H3)</option>
+        <option value="1184x880">1184x880 (Landscape 4:3, Nemotron)</option>
+        <option value="1248x832">1248x832 (Landscape 3:2, Nemotron)</option>
+        <option value="880x1184">880x1184 (Portrait 3:4, Nemotron)</option>
       </select>
 
       <div id="ref-wrap">
-        <label for="ref-files">Reference Images (up to 16, H3-Image)</label>
-        <input id="ref-files" type="file" accept="image/*" multiple />
+        <label for="ref-files">Reference Images (up to 16, drag &amp; drop or click)</label>
+        <div id="drop-zone" style="border:1px dashed var(--border);border-radius:6px;padding:10px;text-align:center;font-size:12px;color:var(--muted);cursor:pointer;">
+          Drop images here or click to select
+          <input id="ref-files" type="file" accept="image/*" multiple style="display:none;" />
+        </div>
+        <div id="ref-badges" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;"></div>
       </div>
 
       <div class="row">
@@ -200,6 +208,50 @@
     let activeJobId = null;
     let activeEs = null;
     let modelMeta = {};
+    let refDataUrls = [];
+
+    function renderRefBadges() {
+      const box = document.getElementById("ref-badges");
+      box.innerHTML = "";
+      refDataUrls.forEach((_, idx) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.textContent = `<Picture ${idx + 1}>`;
+        btn.style.cssText = "flex:0 0 auto;padding:4px 8px;font-size:11px;background:#1d2636;color:#9cc4ff;border:1px solid #30415c;border-radius:4px;";
+        btn.title = "Click to insert into prompt";
+        btn.onclick = () => {
+          const p = document.getElementById("prompt");
+          p.value = (p.value ? p.value + " " : "") + `<Picture ${idx + 1}>`;
+        };
+        box.appendChild(btn);
+      });
+    }
+
+    async function addRefFiles(fileList) {
+      const files = Array.from(fileList || []).slice(0, 16 - refDataUrls.length);
+      for (const file of files) {
+        const url = await new Promise((resolve, reject) => {
+          const fr = new FileReader();
+          fr.onload = () => resolve(fr.result);
+          fr.onerror = reject;
+          fr.readAsDataURL(file);
+        });
+        refDataUrls.push(url);
+      }
+      renderRefBadges();
+    }
+
+    const dropZone = document.getElementById("drop-zone");
+    const refInput = document.getElementById("ref-files");
+    dropZone.onclick = () => refInput.click();
+    refInput.onchange = () => addRefFiles(refInput.files);
+    dropZone.ondragover = (e) => { e.preventDefault(); dropZone.style.borderColor = "var(--accent)"; };
+    dropZone.ondragleave = () => { dropZone.style.borderColor = "var(--border)"; };
+    dropZone.ondrop = (e) => {
+      e.preventDefault();
+      dropZone.style.borderColor = "var(--border)";
+      addRefFiles(e.dataTransfer.files);
+    };
 
     function syncModelUI() {
       const m = document.getElementById("model").value;
@@ -278,14 +330,7 @@
     }
 
     async function readReferenceFiles() {
-      const files = Array.from(document.getElementById("ref-files").files || []).slice(0, 16);
-      const reads = files.map((file) => new Promise((resolve, reject) => {
-        const fr = new FileReader();
-        fr.onload = () => resolve(fr.result);
-        fr.onerror = reject;
-        fr.readAsDataURL(file);
-      }));
-      return Promise.all(reads);
+      return refDataUrls.slice(0, 16);
     }
 
     document.getElementById("model").onchange = syncModelUI;
