@@ -167,12 +167,15 @@ class MiniMaxH3Runner:
                 raise ValueError(
                     f"At most {self.dit_cfg.max_ref_images} reference images are supported"
                 )
-            vae_enc: H3ImageVAEEncoder | None = H3ImageVAEEncoder(self.vae_cfg)
+            vae_enc: H3ImageVAEEncoder | None = H3ImageVAEEncoder.from_pretrained(
+                self.model_dir, self.vae_cfg
+            )
             for ref in reference_images:
                 pil_img = ref if isinstance(ref, Image.Image) else Image.open(ref)
                 ref_latents.append(vae_enc.encode_pil(pil_img))
             del vae_enc
 
+        n_refs = len(ref_latents)
         packed = pack_single_stream_conditioning(
             text_embeds,
             ref_latents=ref_latents or None,
@@ -186,8 +189,17 @@ class MiniMaxH3Runner:
         # ------------------------------------------------------------------ #
         # Stage 2: Layer-by-Layer SSD-Streamed 33.1B DiT (6 Steps)           #
         # ------------------------------------------------------------------ #
-        lat_h = height // self.dit_cfg.vae_spatial_downsample
-        lat_w = width // self.dit_cfg.vae_spatial_downsample
+        # MiniMax-H3-Image generates sizes under 4 MP at 4 MP and downscales,
+        # except for tiny synthetic test grids (< 256px).
+        gen_w, gen_h = width, height
+        if width >= 256 and height >= 256 and (width * height) < (2048 * 2048):
+            import math
+            scale = math.sqrt((2048.0 * 2048.0) / float(width * height))
+            gen_w = min(4096, max(32, int(round(width * scale / 32.0)) * 32))
+            gen_h = min(4096, max(32, int(round(height * scale / 32.0)) * 32))
+
+        lat_h = gen_h // self.dit_cfg.vae_spatial_downsample
+        lat_w = gen_w // self.dit_cfg.vae_spatial_downsample
         mx.random.seed(int(seed))
         latents = mx.random.normal(
             (1, lat_h, lat_w, self.dit_cfg.latent_channels)
@@ -205,7 +217,9 @@ class MiniMaxH3Runner:
                     latents, patch_size=self.dit_cfg.patch_size
                 )
                 n_img = int(img_patches.shape[1])
-                img_coords = build_grid_coords(stream_id=1, gh=gh, gw=gw)
+                img_coords = build_grid_coords(
+                    stream_id=int(packed.text_coords.shape[0]) + n_refs, gh=gh, gw=gw
+                )
 
                 img_h, txt_h, ref_h = resident_head.project_inputs(
                     img_patches, packed.text_embeds, packed.ref_patches, packed.text_coords
@@ -259,6 +273,12 @@ class MiniMaxH3Runner:
             self.model_dir, self.vae_cfg
         )
         png_bytes = vae_dec.decode_to_png(latents)
+        if (gen_w, gen_h) != (width, height):
+            import io
+            img = Image.open(io.BytesIO(png_bytes)).resize((width, height), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format="PNG")
+            png_bytes = buf.getvalue()
         del vae_dec, latents
         gc.collect()
         mx.clear_cache()

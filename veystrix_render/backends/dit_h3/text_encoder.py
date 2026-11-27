@@ -33,7 +33,7 @@ class Qwen3VLLayer(nn.Module):
         num_kv_heads: int = 8,
         head_dim: int = 128,
         intermediate_size: int = 25600,
-        rope_theta: float = 1000000.0,
+        rope_theta: float = 5000000.0,
         eps: float = 1e-6,
     ) -> None:
         super().__init__()
@@ -111,7 +111,7 @@ class Qwen3VLStreamTextEncoder:
             from tokenizers import Tokenizer
 
             tok = Tokenizer.from_file(str(tok_path))
-            ids = list(tok.encode(clean).ids)
+            ids = list(tok.encode(clean, add_special_tokens=False).ids)[:4096]
         else:
             ids = [b % 151936 for b in clean.encode("utf-8")]
         return ids or [1]
@@ -198,11 +198,15 @@ def unpatchify_latents_2x2(
 
 
 def build_grid_coords(stream_id: int, gh: int, gw: int) -> mx.array:
-    """Build 3D multimodal RoPE coordinates [gh*gw, 3] = (stream_id, y, x)."""
-    ys = np.repeat(np.arange(gh, dtype=np.int32), gw)
-    xs = np.tile(np.arange(gw, dtype=np.int32), gh)
-    ts = np.full(gh * gw, stream_id, dtype=np.int32)
-    return mx.array(np.stack([ts, ys, xs], axis=-1))
+    """Build 3D multimodal RoPE coordinates [gh*gw, 3] = (cursor, y, x)."""
+    area = (gh * gw) ** 0.5
+
+    def _axis(n: int) -> np.ndarray:
+        return (np.arange(n, dtype=np.float32) * (1.0 / area) + (1.0 - n / area) * 0.5) * 32.0
+
+    yy, xx = np.meshgrid(_axis(gh), _axis(gw), indexing="ij")
+    ts = np.full(gh * gw, float(stream_id), dtype=np.float32)
+    return mx.array(np.stack([ts, yy.flatten(), xx.flatten()], axis=-1))
 
 
 def pack_single_stream_conditioning(
@@ -213,8 +217,8 @@ def pack_single_stream_conditioning(
 ) -> PackedConditioning:
     """Pack text embeddings and up to 16 reference image latents into one sequence."""
     n_txt = int(text_embeds.shape[1])
-    t_coords = np.zeros((n_txt, 3), dtype=np.int32)
-    t_coords[:, 2] = np.arange(n_txt, dtype=np.int32)
+    t_coords = np.zeros((n_txt, 3), dtype=np.float32)
+    t_coords[:, 0] = np.arange(n_txt, dtype=np.float32)
     text_coords = mx.array(t_coords)
 
     if not ref_latents:
@@ -232,10 +236,10 @@ def pack_single_stream_conditioning(
 
     patch_list: list[mx.array] = []
     coord_list: list[mx.array] = []
-    for idx, lat in enumerate(ref_latents, start=1):
+    for idx, lat in enumerate(ref_latents):
         patches, gh, gw = patchify_latents_2x2(lat, patch_size=patch_size)
         patch_list.append(patches)
-        coord_list.append(build_grid_coords(stream_id=idx + 1, gh=gh, gw=gw))
+        coord_list.append(build_grid_coords(stream_id=n_txt + idx, gh=gh, gw=gw))
 
     ref_patches = mx.concatenate(patch_list, axis=1)
     ref_coords = mx.concatenate(coord_list, axis=0)

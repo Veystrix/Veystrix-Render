@@ -19,30 +19,27 @@ def apply_3d_multimodal_rope(
     coords: mx.array,
     theta: float = 10000.0,
 ) -> mx.array:
-    """Apply 3D multimodal RoPE to [B, H, N, D] using integer [N, 3] (t, y, x) coords."""
+    """Apply half-split 3D multimodal RoPE to [B, H, N, D] using [N, 3] (t, y, x) coords."""
     _, _, _, d = x.shape
-    axis_dim = (d // 6) * 2
-    if axis_dim == 0:
-        return x
+    if d == 128:
+        dims = (16, 24, 24)
+    else:
+        k = max(1, d // 6)
+        dims = (k, k, k)
 
-    def _rot_axis(part: mx.array, pos: mx.array) -> mx.array:
-        half = part.shape[-1] // 2
-        inv = 1.0 / (theta ** (mx.arange(0, half, dtype=mx.float32) / float(half)))
-        ang = pos.astype(mx.float32)[:, None] * inv[None, :]
-        cos = mx.cos(ang)[None, None, :, :].astype(part.dtype)
-        sin = mx.sin(ang)[None, None, :, :].astype(part.dtype)
-        p0 = part[..., :half]
-        p1 = part[..., half:]
-        return mx.concatenate([p0 * cos - p1 * sin, p1 * cos + p0 * sin], axis=-1)
-
-    t_part = _rot_axis(x[..., :axis_dim], coords[:, 0])
-    y_part = _rot_axis(x[..., axis_dim : 2 * axis_dim], coords[:, 1])
-    x_part = _rot_axis(x[..., 2 * axis_dim : 3 * axis_dim], coords[:, 2])
-    tail = x[..., 3 * axis_dim :]
-    parts = [t_part, y_part, x_part]
-    if tail.shape[-1] > 0:
-        parts.append(tail)
-    return mx.concatenate(parts, axis=-1)
+    angs: list[mx.array] = []
+    for ax, dim in enumerate(dims):
+        inv = 1.0 / (theta ** (mx.arange(0, dim, dtype=mx.float32) / float(dim)))
+        angs.append(coords[:, ax].astype(mx.float32)[:, None] * inv[None, :])
+    angles = mx.concatenate(angs, axis=-1)
+    n = int(angles.shape[-1])
+    cos = mx.cos(angles)[None, None, :, :].astype(x.dtype)
+    sin = mx.sin(angles)[None, None, :, :].astype(x.dtype)
+    a = x[..., :n]
+    b = x[..., n : 2 * n]
+    if 2 * n < d:
+        return mx.concatenate([a * cos - b * sin, a * sin + b * cos, x[..., 2 * n :]], axis=-1)
+    return mx.concatenate([a * cos - b * sin, a * sin + b * cos], axis=-1)
 
 
 class H3DiTBlock(nn.Module):
@@ -74,7 +71,7 @@ class H3DiTBlock(nn.Module):
     def __call__(
         self,
         x: mx.array,
-        coords: mx.array,
+        coords: mx.array | None,
         step_idx: int = 0,
         n_img: int | None = None,
     ) -> mx.array:
@@ -109,8 +106,9 @@ class H3DiTBlock(nn.Module):
         k = self.norm_k(self.to_k(h).reshape(b, n, self.num_heads, self.head_dim)).transpose(0, 2, 1, 3)
         v = self.to_v(h).reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
 
-        q = apply_3d_multimodal_rope(q, coords, theta=self.rope_theta)
-        k = apply_3d_multimodal_rope(k, coords, theta=self.rope_theta)
+        if coords is not None:
+            q = apply_3d_multimodal_rope(q, coords, theta=self.rope_theta)
+            k = apply_3d_multimodal_rope(k, coords, theta=self.rope_theta)
 
         attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
         attn_out = self.to_out(attn.transpose(0, 2, 1, 3).reshape(b, n, self.num_heads * self.head_dim))
@@ -131,9 +129,10 @@ class H3TokenRefiner(nn.Module):
         self.blocks = [H3DiTBlock(cfg) for _ in range(2)]
         self.final_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
 
-    def __call__(self, x: mx.array, coords: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, coords: mx.array | None = None) -> mx.array:
+        del coords
         for blk in self.blocks:
-            x = blk(x, coords)
+            x = blk(x, None)
         return self.final_norm(x)
 
 
