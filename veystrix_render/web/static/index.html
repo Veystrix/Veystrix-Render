@@ -4,376 +4,391 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Veystrix-Render Studio</title>
-  <style>
-    :root {
-      --bg: #0b0e14;
-      --panel: #131822;
-      --border: #232b3a;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #4f8cff;
-      --danger: #f85149;
-      --ok: #3fb950;
-      --warn: #d29922;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-    }
-    header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      padding: 14px 24px;
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
-    }
-    .brand { font-weight: 600; font-size: 16px; letter-spacing: 0.2px; }
-    .status-pill {
-      font-size: 12px;
-      padding: 4px 10px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      color: var(--muted);
-    }
-    .status-pill.ready { color: var(--ok); border-color: rgba(63,185,80,0.4); }
-    main {
-      max-width: 1180px;
-      margin: 24px auto;
-      padding: 0 20px;
-      display: grid;
-      grid-template-columns: 380px 1fr;
-      gap: 20px;
-    }
-    .card {
-      background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 16px;
-    }
-    label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
-    textarea, select, input[type="number"], input[type="file"] {
-      width: 100%;
-      background: var(--bg);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      padding: 8px 10px;
-      font-size: 13px;
-    }
-    textarea { min-height: 96px; resize: vertical; }
-    .row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-    .toggle { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 13px; }
-    .license-badge {
-      margin-top: 8px;
-      padding: 8px 10px;
-      border-radius: 6px;
-      background: rgba(210, 153, 34, 0.08);
-      border: 1px solid rgba(210, 153, 34, 0.35);
-      color: var(--warn);
-      font-size: 11px;
-    }
-    .actions { display: flex; gap: 10px; margin-top: 16px; }
-    button {
-      flex: 1;
-      padding: 10px 14px;
-      border: none;
-      border-radius: 6px;
-      font-weight: 600;
-      font-size: 13px;
-      cursor: pointer;
-    }
-    #btn-generate { background: var(--accent); color: #fff; }
-    #btn-cancel { background: var(--danger); color: #fff; display: none; }
-    .metrics {
-      display: flex;
-      gap: 16px;
-      flex-wrap: wrap;
-      font-size: 12px;
-      color: var(--muted);
-      margin-bottom: 12px;
-    }
-    .preview-box {
-      aspect-ratio: 1 / 1;
-      background: #07090d;
-      border: 1px dashed var(--border);
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-    }
-    .preview-box img { max-width: 100%; max-height: 100%; display: block; }
-    .gallery {
-      margin-top: 20px;
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
-      gap: 12px;
-    }
-    .gal-item {
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow: hidden;
-      font-size: 12px;
-    }
-    .gal-item img { width: 100%; aspect-ratio: 1/1; object-fit: cover; display: block; }
-    .gal-meta { padding: 8px; color: var(--muted); }
-    .gal-meta a { color: var(--accent); text-decoration: none; margin-right: 8px; }
-    @media (max-width: 840px) { main { grid-template-columns: 1fr; } }
-  </style>
+  <link rel="stylesheet" href="/static/studio.css" />
 </head>
 <body>
-  <header>
-    <div class="brand">Veystrix-Render Studio</div>
-    <div id="model-status" class="status-pill">Checking model status...</div>
-  </header>
-
-  <main>
-    <section class="card">
-      <label for="model">Model</label>
-      <select id="model">
-        <option value="h3-image">MiniMax-H3-Image (6-step DiT)</option>
-        <option value="nemotron">Nemotron-Labs-Image-30B-A3B (AR-MoE)</option>
-      </select>
-      <div id="license-badge" class="license-badge"></div>
-
-      <label for="prompt">Prompt</label>
-      <textarea id="prompt" placeholder="Describe the image to generate locally..."></textarea>
-
-      <label for="size">Resolution</label>
-      <select id="size">
-        <option value="1024x1024">1024x1024 (Square)</option>
-        <option value="1536x1024">1536x1024 (Landscape 3:2, H3)</option>
-        <option value="1024x1536">1024x1536 (Portrait 2:3, H3)</option>
-        <option value="2048x2048">2048x2048 (2K Square, H3)</option>
-        <option value="4096x4096">4096x4096 (4K 16MP, H3)</option>
-        <option value="auto">auto (Match &lt;Picture 1&gt; aspect, H3)</option>
-        <option value="1184x880">1184x880 (Landscape 4:3, Nemotron)</option>
-        <option value="1248x832">1248x832 (Landscape 3:2, Nemotron)</option>
-        <option value="880x1184">880x1184 (Portrait 3:4, Nemotron)</option>
-      </select>
-
-      <div id="ref-wrap">
-        <label for="ref-files">Reference Images (up to 16, drag &amp; drop or click)</label>
-        <div id="drop-zone" style="border:1px dashed var(--border);border-radius:6px;padding:10px;text-align:center;font-size:12px;color:var(--muted);cursor:pointer;">
-          Drop images here or click to select
-          <input id="ref-files" type="file" accept="image/*" multiple style="display:none;" />
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span class="brand-name">Veystrix-Render</span>
+          <span id="app-version" class="version-chip">Studio</span>
         </div>
-        <div id="ref-badges" style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;"></div>
+        <div id="hw-chip" class="hw-pill" title="Apple Silicon Hardware">Apple Silicon</div>
       </div>
 
-      <div class="row">
-        <div>
-          <label for="seed">Seed</label>
-          <input id="seed" type="number" value="42" />
+      <nav class="mode-tabs" role="tablist" aria-label="Workspace View">
+        <button class="mode-tab active" data-mode="canvas" role="tab" aria-selected="true">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2" width="12" height="12" rx="2"/><circle cx="6" cy="6" r="1.2"/><path d="M2.5 11.5l3-3 2.5 2.5 2-2 3.5 3"/></svg>
+          Studio Canvas
+        </button>
+        <button class="mode-tab" data-mode="nodes" role="tab" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2.5" width="4.5" height="4" rx="1"/><rect x="10" y="2.5" width="4.5" height="4" rx="1"/><rect x="10" y="9.5" width="4.5" height="4" rx="1"/><path d="M6 4.5h4M8 4.5v7h2"/></svg>
+          Node Pipeline
+        </button>
+        <button class="mode-tab" data-mode="compare" role="tab" aria-selected="false">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="2.5" width="12" height="11" rx="1.5"/><path d="M8 2.5v11"/></svg>
+          Compare A/B
+        </button>
+      </nav>
+
+      <div class="topbar-right">
+        <button id="btn-queue" class="icon-pill" title="Render Queue">
+          <span class="dot idle" id="queue-dot"></span>
+          <span>Queue <strong id="queue-count">0</strong></span>
+        </button>
+        <div id="model-status" class="status-pill">Checking engine...</div>
+        <button id="btn-theme" class="icon-btn" title="Toggle Light / Dark Theme">🌙</button>
+        <button id="btn-toggle-gallery" class="icon-btn" title="Toggle Gallery Rail (G)">
+          <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1.5" y="2" width="13" height="12" rx="1.5"/><path d="M10.5 2v12"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main 3-Pane Studio Grid -->
+    <div class="workspace" id="workspace">
+      <!-- Left Control Workbench -->
+      <aside class="panel workbench" id="workbench">
+        <div class="scroll-body">
+          <!-- Dedicated H3-Image Engine Card -->
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">Engine · v0.1.0</span>
+              <button id="btn-license-info" class="link-btn" type="button">License</button>
+            </div>
+            <div class="model-card active" style="width:100%;cursor:default;">
+              <div class="mc-top">
+                <span class="mc-name">MiniMax-H3-Image</span>
+                <span class="mc-tag" id="engine-tier-tag">6-Step DiT</span>
+              </div>
+              <div class="mc-sub">33.1B Streamed · M4 Metal W8A8 / BF16 · Multi-Ref Edit</div>
+            </div>
+            <input type="hidden" id="model" value="h3-image" />
+            <div id="license-badge" class="license-popover" style="display:none;"></div>
+          </section>
+
+          <!-- Prompt Workbench -->
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">Prompt</span>
+              <div class="section-actions">
+                <select id="prompt-preset" class="mini-select" title="Load Prompt Preset">
+                  <option value="">Templates…</option>
+                  <option value="editorial">Editorial Portrait</option>
+                  <option value="cyberpunk">Cyberpunk Rain Street</option>
+                  <option value="architectural">Brutalist Architecture</option>
+                  <option value="macro">Macro Dewdrop Botanical</option>
+                  <option value="product">Luxury Watch Studio</option>
+                  <option value="poster">Swiss Typography Poster</option>
+                  <option value="oil">Classical Oil Landscape</option>
+                </select>
+                <button id="btn-clear-prompt" class="link-btn" type="button">Clear</button>
+              </div>
+            </div>
+            <div class="prompt-box">
+              <textarea id="prompt" rows="5" placeholder="Describe subject, lighting, lens, composition, and texture in detail... (⌘+Enter to render)"></textarea>
+              <div class="prompt-footer">
+                <span id="prompt-stats">0 words</span>
+                <span class="kbd-hint">⌘↵ Generate</span>
+              </div>
+            </div>
+            <div class="style-chips" id="style-chips">
+              <button type="button" class="chip" data-add="shot on 35mm Kodak Portra 400, natural grain">35mm Film</button>
+              <button type="button" class="chip" data-add="golden hour directional sunlight, warm rim light">Golden Hour</button>
+              <button type="button" class="chip" data-add="volumetric fog, atmospheric depth, dramatic shadows">Volumetric</button>
+              <button type="button" class="chip" data-add="studio softbox key light, crisp micro-contrast">Studio Light</button>
+              <button type="button" class="chip" data-add="85mm f/1.4 shallow depth of field, creamy bokeh">85mm Bokeh</button>
+              <button type="button" class="chip" data-add="ultra-detailed textures, sharp focus, editorial color grading">Editorial</button>
+            </div>
+          </section>
+
+          <!-- Reference Images (H3 Multi-Ref) -->
+          <section class="section" id="ref-wrap">
+            <div class="section-head">
+              <span class="section-title">Reference Images <span class="muted" id="ref-counter">(0/16)</span></span>
+              <button id="btn-clear-refs" class="link-btn" type="button" style="display:none;">Clear</button>
+            </div>
+            <div id="drop-zone" class="drop-zone">
+              <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M10 13V4m0 0L6.5 7.5M10 4l3.5 3.5"/><path d="M3 13.5v1.5A2 2 0 005 17h10a2 2 0 002-2v-1.5"/></svg>
+              <span>Drop, click, or <strong>⌘V paste</strong> images for <code>&lt;Picture N&gt;</code></span>
+              <input id="ref-files" type="file" accept="image/*" multiple style="display:none;" />
+            </div>
+            <div id="ref-grid" class="ref-grid"></div>
+          </section>
+
+          <!-- Aspect Ratio & Resolution -->
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">Canvas &amp; Aspect</span>
+              <span id="size-readout" class="mono-badge">1024 × 1024</span>
+            </div>
+            <div class="aspect-grid" id="aspect-grid">
+              <button type="button" class="aspect-btn active" data-aspect="1:1"><span class="ar-box ar-1-1"></span>1:1</button>
+              <button type="button" class="aspect-btn" data-aspect="3:2"><span class="ar-box ar-3-2"></span>3:2</button>
+              <button type="button" class="aspect-btn" data-aspect="2:3"><span class="ar-box ar-2-3"></span>2:3</button>
+              <button type="button" class="aspect-btn" data-aspect="16:9"><span class="ar-box ar-16-9"></span>16:9</button>
+              <button type="button" class="aspect-btn" data-aspect="9:16"><span class="ar-box ar-9-16"></span>9:16</button>
+              <button type="button" class="aspect-btn" data-aspect="4:3"><span class="ar-box ar-4-3"></span>4:3</button>
+              <button type="button" class="aspect-btn" data-aspect="auto"><span class="ar-box ar-auto"></span>Auto</button>
+            </div>
+            <div class="tier-row" id="tier-row">
+              <button type="button" class="tier-btn" data-tier="draft">768px</button>
+              <button type="button" class="tier-btn active" data-tier="1mp">1MP</button>
+              <button type="button" class="tier-btn" data-tier="2mp">2MP</button>
+              <button type="button" class="tier-btn" data-tier="4mp">4MP 2K</button>
+              <button type="button" class="tier-btn" data-tier="16mp">16MP</button>
+            </div>
+            <input type="hidden" id="size" value="1024x1024" />
+          </section>
+
+          <!-- Speed Preset & Sampler Controls -->
+          <section class="section">
+            <div class="section-head">
+              <span class="section-title">Speed Preset &amp; Seed</span>
+            </div>
+            <div id="h3-quality-wrap" class="segmented-3">
+              <button type="button" class="seg-btn" data-preset="turbo" title="4-step PDD draft mode (33% faster DiT)">
+                ⚡ Turbo 4-Step
+              </button>
+              <button type="button" class="seg-btn active" data-preset="balanced" title="Full 6-step BF16 zero-loss quality + fused Metal kernels + NVMe read-ahead">
+                ✦ Balanced 6-Step
+              </button>
+              <button type="button" class="seg-btn" data-preset="ultra" title="6-step 4MP super-sampled exact PyTorch rounding">
+                ◈ Ultra 4MP
+              </button>
+            </div>
+
+            <div class="control-grid">
+              <div class="field">
+                <label for="seed">Seed</label>
+                <div class="seed-input-wrap">
+                  <input id="seed" type="number" value="42" />
+                  <button type="button" id="btn-rand-seed" class="mini-icon-btn" title="Randomize Seed">🎲</button>
+                  <button type="button" id="btn-lock-seed" class="mini-icon-btn" title="Lock/Unlock Seed (Auto-increment when unlocked)">🔓</button>
+                </div>
+              </div>
+              <div class="field">
+                <label>Batch Variations</label>
+                <div class="batch-pills" id="batch-pills">
+                  <button type="button" class="batch-btn active" data-batch="1">1×</button>
+                  <button type="button" class="batch-btn" data-batch="2">2×</button>
+                  <button type="button" class="batch-btn" data-batch="4">4×</button>
+                </div>
+              </div>
+            </div>
+
+
+
+            <label class="switch-row">
+              <input id="live-preview" type="checkbox" checked />
+              <span>Live step-by-step preview</span>
+            </label>
+
+            <details class="advanced-box">
+              <summary>Engine &amp; Memory Tuning</summary>
+              <div class="adv-grid">
+                <div class="field">
+                  <label for="resident-blocks">RAM Block Cache</label>
+                  <select id="resident-blocks">
+                    <option value="0" selected>0 Blocks (Best for 16 GB · No Swap)</option>
+                    <option value="4">4 Blocks (24+ GB Mac)</option>
+                    <option value="8">8 Blocks (32+ GB Mac)</option>
+                    <option value="12">12 Blocks (48+ GB Mac)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cache-limit">MLX Cache Limit</label>
+                  <select id="cache-limit">
+                    <option value="0.5" selected>0.5 GB (Best for 16 GB)</option>
+                    <option value="1.0">1.0 GB (Standard)</option>
+                    <option value="2.0">2.0 GB (24+ GB Mac)</option>
+                    <option value="4.0">4.0 GB (32+ GB Mac)</option>
+                  </select>
+                </div>
+                <div class="field" style="grid-column: span 2;">
+                  <label for="batch-tiles">VAE Tile Batch</label>
+                  <select id="batch-tiles">
+                    <option value="8">8 Tiles (Low RAM)</option>
+                    <option value="16" selected>16 Tiles (Best for 16 GB)</option>
+                    <option value="32">32 Tiles (24+ GB Mac)</option>
+                  </select>
+                </div>
+              </div>
+            </details>
+          </section>
         </div>
-        <div id="temp-wrap">
-          <label for="temperature">Temperature</label>
-          <input id="temperature" type="number" step="0.05" min="0" max="2" value="0.9" />
+
+        <!-- Sticky Generate Bar -->
+        <div class="generate-bar">
+          <button id="btn-generate" class="btn-primary" type="button">
+            <span class="btn-glow"></span>
+            <span id="btn-gen-label">Generate Image</span>
+          </button>
+          <button id="btn-cancel" class="btn-danger" type="button" style="display:none;">Stop</button>
         </div>
-      </div>
+      </aside>
 
-      <label id="preview-wrap" class="toggle">
-        <input id="live-preview" type="checkbox" />
-        <span>Live progressive preview (reserves ~0.65 GiB)</span>
-      </label>
-
-      <div class="actions">
-        <button id="btn-generate">Generate</button>
-        <button id="btn-cancel">Cancel</button>
-      </div>
-    </section>
-
-    <section class="card">
-      <div class="metrics">
-        <span id="m-status">Idle</span>
-        <span id="m-rows">Layer/Row 0 / 50</span>
-        <span id="m-elapsed">0.0s</span>
-        <span id="m-ram">RAM 0.0 MB</span>
-      </div>
-      <div class="preview-box" id="preview-box">
-        <span style="color: var(--muted); font-size: 13px;">Rendered image will appear here</span>
-      </div>
-      <h3 style="margin: 20px 0 8px; font-size: 14px;">Local Gallery</h3>
-      <div class="gallery" id="gallery"></div>
-    </section>
-  </main>
-
-  <script>
-    let activeJobId = null;
-    let activeEs = null;
-    let modelMeta = {};
-    let refDataUrls = [];
-
-    function renderRefBadges() {
-      const box = document.getElementById("ref-badges");
-      box.innerHTML = "";
-      refDataUrls.forEach((_, idx) => {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.textContent = `<Picture ${idx + 1}>`;
-        btn.style.cssText = "flex:0 0 auto;padding:4px 8px;font-size:11px;background:#1d2636;color:#9cc4ff;border:1px solid #30415c;border-radius:4px;";
-        btn.title = "Click to insert into prompt";
-        btn.onclick = () => {
-          const p = document.getElementById("prompt");
-          p.value = (p.value ? p.value + " " : "") + `<Picture ${idx + 1}>`;
-        };
-        box.appendChild(btn);
-      });
-    }
-
-    async function addRefFiles(fileList) {
-      const files = Array.from(fileList || []).slice(0, 16 - refDataUrls.length);
-      for (const file of files) {
-        const url = await new Promise((resolve, reject) => {
-          const fr = new FileReader();
-          fr.onload = () => resolve(fr.result);
-          fr.onerror = reject;
-          fr.readAsDataURL(file);
-        });
-        refDataUrls.push(url);
-      }
-      renderRefBadges();
-    }
-
-    const dropZone = document.getElementById("drop-zone");
-    const refInput = document.getElementById("ref-files");
-    dropZone.onclick = () => refInput.click();
-    refInput.onchange = () => addRefFiles(refInput.files);
-    dropZone.ondragover = (e) => { e.preventDefault(); dropZone.style.borderColor = "var(--accent)"; };
-    dropZone.ondragleave = () => { dropZone.style.borderColor = "var(--border)"; };
-    dropZone.ondrop = (e) => {
-      e.preventDefault();
-      dropZone.style.borderColor = "var(--border)";
-      addRefFiles(e.dataTransfer.files);
-    };
-
-    function syncModelUI() {
-      const m = document.getElementById("model").value;
-      const isH3 = m === "h3-image";
-      document.getElementById("ref-wrap").style.display = isH3 ? "block" : "none";
-      document.getElementById("temp-wrap").style.display = isH3 ? "none" : "block";
-      document.getElementById("preview-wrap").style.display = isH3 ? "none" : "flex";
-
-      const info = modelMeta[m];
-      const badge = document.getElementById("license-badge");
-      const pill = document.getElementById("model-status");
-      if (info) {
-        badge.textContent = info.license_badge || "";
-        pill.textContent = info.ready ? `${info.label} Ready` : info.message;
-        pill.className = "status-pill" + (info.ready ? " ready" : "");
-      }
-    }
-
-    async function refreshStatus() {
-      const res = await fetch("/api/status");
-      const data = await res.json();
-      modelMeta = data.models || {};
-      syncModelUI();
-    }
-
-    async function refreshGallery() {
-      const res = await fetch("/api/gallery");
-      const data = await res.json();
-      const gal = document.getElementById("gallery");
-      gal.innerHTML = "";
-      for (const item of data.items) {
-        const div = document.createElement("div");
-        div.className = "gal-item";
-        div.innerHTML = `
-          <img src="${item.image_url}" alt="render" />
-          <div class="gal-meta">
-            <div>${item.model} · Seed ${item.seed} · ${item.elapsed_sec}s</div>
-            <div style="margin-top:4px;">
-              <a href="${item.permalink}">Permalink</a>
-              <a href="${item.image_url}" download="${item.job_id}.png">Download PNG</a>
+      <!-- Center Viewport (Canvas / Node Graph / Compare) -->
+      <main class="viewport" id="viewport">
+        <!-- VIEW 1: Studio Canvas -->
+        <div class="view-pane active" id="view-canvas">
+          <!-- Floating Canvas Toolbar -->
+          <div class="canvas-toolbar">
+            <div class="tb-group">
+              <button type="button" class="tb-btn" id="btn-zoom-out" title="Zoom Out (-)">−</button>
+              <span class="tb-readout" id="zoom-readout">Fit</span>
+              <button type="button" class="tb-btn" id="btn-zoom-in" title="Zoom In (+)">+</button>
+              <button type="button" class="tb-btn" id="btn-zoom-fit" title="Fit to Canvas (0)">Fit</button>
+              <button type="button" class="tb-btn" id="btn-zoom-100" title="Actual Pixels (1:1)">1:1</button>
+            </div>
+            <div class="tb-group" id="canvas-actions" style="display:none;">
+              <button type="button" class="tb-btn" id="btn-use-ref" title="Send current render to <Picture 1>">Use as Ref</button>
+              <button type="button" class="tb-btn" id="btn-send-compare" title="Compare A/B">Compare</button>
+              <a class="tb-btn tb-accent" id="btn-download-current" href="#" download>Download PNG</a>
             </div>
           </div>
-        `;
-        gal.appendChild(div);
-      }
-    }
 
-    function updateMetrics(d) {
-      document.getElementById("m-status").textContent = d.error ? `Error: ${d.error}` : (d.phase || d.status);
-      document.getElementById("m-rows").textContent = `Progress ${d.rows_done} / ${d.rows_total}`;
-      document.getElementById("m-elapsed").textContent = `${d.elapsed_sec}s`;
-      document.getElementById("m-ram").textContent = `RAM ${d.pool_resident_mb} MB`;
-      if (d.preview_b64) {
-        document.getElementById("preview-box").innerHTML =
-          `<img src="data:image/png;base64,${d.preview_b64}" alt="preview" />`;
-      } else if (d.image_url) {
-        document.getElementById("preview-box").innerHTML =
-          `<img src="${d.image_url}" alt="result" />`;
-      }
-    }
+          <!-- Zoomable/Pannable Stage -->
+          <div class="stage" id="canvas-stage">
+            <div class="stage-transform" id="stage-transform">
+              <div class="empty-state" id="empty-state">
+                <div class="empty-orb"></div>
+                <h2>Ready to Render on Apple Silicon</h2>
+                <p>Zero-overhead BF16 layer streaming · Native MLX async prefetch · Batched ViT VAE</p>
+                <div class="empty-hints">
+                  <span><strong>⌘↵</strong> Generate</span>
+                  <span><strong>Scroll</strong> Zoom</span>
+                  <span><strong>Drag</strong> Pan</span>
+                  <span><strong>⌘V</strong> Paste Reference</span>
+                </div>
+              </div>
+              <img id="stage-image" class="stage-image" alt="Rendered output" style="display:none;" />
+            </div>
+          </div>
 
-    function attachJob(jobId) {
-      activeJobId = jobId;
-      if (activeEs) activeEs.close();
-      document.getElementById("btn-cancel").style.display = "block";
-      activeEs = new EventSource(`/api/jobs/${jobId}/events`);
-      activeEs.onmessage = (ev) => {
-        const d = JSON.parse(ev.data);
-        updateMetrics(d);
-        if (d.status === "done" || d.status === "error" || d.status === "cancelled") {
-          activeEs.close();
-          document.getElementById("btn-cancel").style.display = "none";
-          refreshGallery();
-        }
-      };
-    }
+          <!-- Live 3-Stage Telemetry & Progress HUD -->
+          <div class="telemetry-hud" id="telemetry-hud">
+            <div class="hud-stages">
+              <div class="hud-stage" id="st-1"><span class="st-dot"></span><span>1. Qwen3-VL</span><strong id="t-te">—</strong></div>
+              <div class="hud-sep"></div>
+              <div class="hud-stage" id="st-2"><span class="st-dot"></span><span>2. 6-Step DiT</span><strong id="t-dit">—</strong></div>
+              <div class="hud-sep"></div>
+              <div class="hud-stage" id="st-3"><span class="st-dot"></span><span>3. Batched VAE</span><strong id="t-vae">—</strong></div>
+            </div>
+            <div class="progress-track">
+              <div class="progress-fill" id="progress-fill" style="width:0%"></div>
+            </div>
+            <div class="hud-metrics">
+              <span id="m-status" class="m-phase">Idle</span>
+              <div class="m-pills">
+                <span id="m-cache" class="m-pill cache-hit" style="display:none;">⚡ Prompt Cached</span>
+                <span id="m-rows" class="m-pill">0 / 50</span>
+                <span id="m-speed" class="m-pill">— lyr/s</span>
+                <span id="m-eta" class="m-pill">ETA —</span>
+                <span id="m-elapsed" class="m-pill">0.0s</span>
+                <span id="m-ram" class="m-pill">RAM 0 MB</span>
+              </div>
+            </div>
+          </div>
+        </div>
 
-    async function readReferenceFiles() {
-      return refDataUrls.slice(0, 16);
-    }
+        <!-- VIEW 2: Interactive Visual Node Pipeline -->
+        <div class="view-pane" id="view-nodes">
+          <div class="nodes-toolbar">
+            <div class="tb-group">
+              <span class="node-title-badge">Live Pipeline Graph</span>
+              <span class="muted small">Drag nodes · Click to inspect · Syncs live with Studio</span>
+            </div>
+            <div class="tb-group">
+              <button type="button" class="tb-btn" id="btn-node-layout">Auto-Layout</button>
+              <button type="button" class="tb-btn" id="btn-export-wf">Export Workflow JSON</button>
+              <button type="button" class="tb-btn" id="btn-import-wf">Import JSON</button>
+              <input type="file" id="wf-file-input" accept=".json" style="display:none;" />
+              <button type="button" class="tb-btn tb-accent" id="btn-node-run">▶ Run Graph</button>
+            </div>
+          </div>
+          <div class="node-canvas" id="node-canvas">
+            <svg class="node-wires" id="node-wires"></svg>
+            <div class="node-layer" id="node-layer"></div>
+          </div>
+        </div>
 
-    document.getElementById("model").onchange = syncModelUI;
+        <!-- VIEW 3: Before/After Split Compare -->
+        <div class="view-pane" id="view-compare">
+          <div class="compare-toolbar">
+            <div class="tb-group">
+              <label class="small muted">Left (A):</label>
+              <select id="compare-a" class="mini-select"></select>
+            </div>
+            <div class="tb-group">
+              <label class="small muted">Right (B):</label>
+              <select id="compare-b" class="mini-select"></select>
+            </div>
+          </div>
+          <div class="compare-stage" id="compare-stage">
+            <div class="compare-empty" id="compare-empty">
+              Select two renders from your gallery (or a reference image + output) to compare side-by-side.
+            </div>
+            <div class="compare-frame" id="compare-frame" style="display:none;">
+              <img id="cmp-img-b" class="cmp-img" alt="Image B" />
+              <div class="cmp-clip" id="cmp-clip">
+                <img id="cmp-img-a" class="cmp-img" alt="Image A" />
+              </div>
+              <div class="cmp-divider" id="cmp-divider">
+                <div class="cmp-handle">⇔</div>
+              </div>
+              <span class="cmp-label left" id="cmp-label-a">A</span>
+              <span class="cmp-label right" id="cmp-label-b">B</span>
+            </div>
+          </div>
+        </div>
+      </main>
 
-    document.getElementById("btn-generate").onclick = async () => {
-      const refs = await readReferenceFiles();
-      const payload = {
-        model: document.getElementById("model").value,
-        prompt: document.getElementById("prompt").value,
-        size: document.getElementById("size").value,
-        seed: Number(document.getElementById("seed").value),
-        temperature: Number(document.getElementById("temperature").value),
-        live_preview: document.getElementById("live-preview").checked,
-        reference_images: refs,
-      };
-      const res = await fetch("/api/generate", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
-      const data = await res.json();
-      if (!res.ok) {
-        document.getElementById("m-status").textContent = `Error: ${data.error}`;
-        return;
-      }
-      history.replaceState(null, "", data.redirect_url);
-      attachJob(data.job_id);
-    };
+      <!-- Right Gallery & Inspector Rail -->
+      <aside class="panel gallery-rail" id="gallery-rail">
+        <div class="rail-header">
+          <div class="rail-tabs">
+            <button type="button" class="rail-tab active" data-rail="gallery">Gallery <span id="gal-count" class="count-badge">0</span></button>
+            <button type="button" class="rail-tab" data-rail="inspector">Inspector</button>
+          </div>
+        </div>
 
-    document.getElementById("btn-cancel").onclick = async () => {
-      if (!activeJobId) return;
-      await fetch(`/api/jobs/${activeJobId}/cancel`, { method: "POST" });
-    };
+        <!-- Gallery Sub-pane -->
+        <div class="rail-pane active" id="rail-gallery">
+          <div class="gal-controls">
+            <input id="gal-search" type="search" placeholder="Filter prompts, seeds..." />
+            <div class="gal-filters">
+              <button type="button" class="gf-btn active" data-filter="all">All</button>
+              <button type="button" class="gf-btn" data-filter="fav">★ Starred</button>
+            </div>
+          </div>
+          <div class="gallery-list" id="gallery"></div>
+        </div>
 
-    const params = new URLSearchParams(window.location.search);
-    if (params.get("job")) {
-      fetch(`/api/jobs/${params.get("job")}`)
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => { if (d) updateMetrics(d); });
-    }
+        <!-- Inspector Sub-pane -->
+        <div class="rail-pane" id="rail-inspector">
+          <div id="inspector-body" class="inspector-body">
+            <p class="muted small">Select any generated image to inspect parameters, stage timings, and metadata.</p>
+          </div>
+        </div>
+      </aside>
+    </div>
 
-    refreshStatus();
-    refreshGallery();
-  </script>
+    <!-- Floating Queue Drawer -->
+    <div class="queue-drawer" id="queue-drawer" style="display:none;">
+      <div class="qd-head">
+        <strong>Render Queue</strong>
+        <button type="button" id="btn-close-queue" class="link-btn">Close</button>
+      </div>
+      <div id="queue-list" class="qd-list"></div>
+    </div>
+
+    <!-- Toast Container -->
+    <div id="toast-root" class="toast-root"></div>
+  </div>
+
+  <script src="/static/studio.js"></script>
 </body>
 </html>

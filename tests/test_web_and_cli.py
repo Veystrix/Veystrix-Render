@@ -28,10 +28,9 @@ class _FakeBackend:
         width: int = 1024,
         height: int = 1024,
         seed: int = 42,
-        temperature: float = 0.9,
-        top_p: float = 1.0,
         live_preview: bool = False,
         on_progress=None,
+        **_kwargs,
     ) -> bytes:
         if on_progress is not None:
             on_progress(
@@ -52,9 +51,9 @@ class _FakeBackend:
 def test_web_redirects_sse_and_gallery(tmp_path: Path) -> None:
     server = create_studio_server(
         port=0,
-        model_dir=tmp_path / "model",
+        h3_model_dir=tmp_path / "model",
         output_dir=tmp_path / "out",
-        backend_factory=lambda _mdir: _FakeBackend(),
+        h3_backend_factory=lambda _mdir: _FakeBackend(),
     )
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -88,7 +87,7 @@ def test_web_redirects_sse_and_gallery(tmp_path: Path) -> None:
         # 4. POST /api/generate -> SSE -> gallery & PNG download
         req = urllib.request.Request(
             f"http://127.0.0.1:{port}/api/generate",
-            data=json.dumps({"model": "nemotron", "prompt": "test mountain", "size": "1024x1024", "seed": 7}).encode("utf-8"),
+            data=json.dumps({"model": "h3-image", "prompt": "test mountain", "size": "1024x1024", "seed": 7}).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
         )

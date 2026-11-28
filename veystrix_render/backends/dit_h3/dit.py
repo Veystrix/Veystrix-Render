@@ -1,337 +1,511 @@
-"""Clean-room 50-layer dense single-stream DiT and SSD layer streamer for H3-Image."""
+"""High-speed 50-layer single-stream DiT with double-buffered GPU pipelining and zero-copy I/O."""
 
 from __future__ import annotations
 
-import math
-import threading
-from concurrent.futures import Future, ThreadPoolExecutor
+import json
+from functools import cache
 from pathlib import Path
+from typing import Any, Callable
 
 import mlx.core as mx
-import mlx.nn as nn
-from safetensors import safe_open
+import numpy as np
 
 from veystrix_render.backends.dit_h3.config import H3DiTConfig
+from veystrix_render.backends.dit_h3.fast_io import SafetensorsPrefetcher
+from veystrix_render.backends.dit_h3.ops import (
+    BF16,
+    F32,
+    apply_rope_dit,
+    arrays,
+    linear,
+    modulate_affine,
+    qlinear,
+    rms_norm_torch,
+    swiglu,
+)
+
+ROPE_FREQ = 16
+ROPE_THETA = 10000.0
+DIT_EPS = 1e-5
+NUM_REFINER = 2
+_LINEARS = (
+    "attn.to_q",
+    "attn.to_k",
+    "attn.to_v",
+    "attn.to_out.0",
+    "ff.net.0.proj",
+    "ff.net.2",
+)
+_NORMS = ("norm1.weight", "norm2.weight", "attn.norm_q.weight", "attn.norm_k.weight")
 
 
-def apply_3d_multimodal_rope(
+def _compile_opt(fn):
+    c = getattr(mx, "compile", None)
+    if callable(c):
+        try:
+            return c(fn)
+        except Exception:
+            return fn
+    return fn
+
+
+_swiglu_compiled = _compile_opt(swiglu)
+_rope_compiled = _compile_opt(apply_rope_dit)
+
+
+def _select_rows(ids: mx.array, table: mx.array, rows: tuple[int, ...]) -> mx.array:
+    value = table[rows[-1]]
+    for r in reversed(rows[:-1]):
+        value = mx.where(ids == r, table[r], value)
+    return value
+
+
+@cache
+def _shift_kernel(rows: tuple[int, ...]):
+    return _compile_opt(
+        lambda x, ids, scale, shift: x * (1.0 + _select_rows(ids, scale, rows)) + _select_rows(ids, shift, rows)
+    )
+
+
+@cache
+def _gated_add_kernel(rows: tuple[int, ...]):
+    return _compile_opt(
+        lambda x, y, ids, gate: x + y * _select_rows(ids, gate, rows)
+    )
+
+
+def _build_segment_index(block_runs: list[tuple[int, int, int]]) -> tuple[mx.array, tuple[int, ...]]:
+    ids = np.concatenate([np.full(e - s, c, dtype=np.int32) for s, e, c in block_runs])
+    rows = tuple(sorted({c for _, _, c in block_runs}))
+    return mx.array(ids[:, None]), rows
+
+
+def _as_bf16(v: mx.array) -> mx.array:
+    return mx.view(v, BF16) if v.dtype == mx.uint16 else v
+
+
+def _cast_tree(tree: Any, dtype) -> Any:
+    if dtype == BF16:
+        return tree
+    if isinstance(tree, dict):
+        return {k: _cast_tree(v, dtype) for k, v in tree.items()}
+    if isinstance(tree, mx.array) and tree.dtype in (BF16, F32, mx.float16):
+        return tree.astype(dtype)
+    return tree
+
+
+def _extract_block_fast(
+    params: dict[str, mx.array],
+    prefix: str,
+    quant: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """O(1) direct key extraction supporting fused QKV and standard linear layouts."""
+    if prefix and f"{prefix}norm1.weight" not in params:
+        prefix = ""
+    out: dict[str, Any] = {}
+    is_quant = bool(quant and quant.get("quantized"))
+    candidates = ("attn.to_qkv",) + _LINEARS
+    for name in candidates:
+        w_key = f"{prefix}{name}.weight"
+        if w_key not in params:
+            continue
+        layer: dict[str, Any] = {"weight": _as_bf16(params[w_key])}
+        b_key = f"{prefix}{name}.bias"
+        if b_key in params:
+            layer["bias"] = _as_bf16(params[b_key])
+        ws_key = f"{prefix}{name}.weight_scale"
+        if ws_key in params:
+            layer["weight_scale"] = params[ws_key]
+        elif is_quant:
+            s_key = f"{prefix}{name}.scales"
+            if s_key in params:
+                layer["scales"] = _as_bf16(params[s_key])
+                layer["biases"] = _as_bf16(params[f"{prefix}{name}.biases"])
+                q = (quant or {}).get("per_layer", {}).get(name, quant or {})
+                layer["bits"] = int(q.get("bits", 8))
+                layer["group_size"] = int(q.get("group_size", 64))
+        out[name] = layer
+    for name in _NORMS:
+        out[name] = _as_bf16(params[f"{prefix}{name}"])
+    return out
+
+
+def rope_tables(
+    position_ids: np.ndarray,
+    head_dim: int = 128,
+    dtype=BF16,
+    theta: float = ROPE_THETA,
+) -> tuple[mx.array, mx.array]:
+    """Precompute 3-axis rotary (cos, sin) tables once per image."""
+    rope_freq = ROPE_FREQ if head_dim >= 96 else max(1, head_dim // 6)
+    inv_freq = (
+        np.float32(1.0)
+        / np.power(
+            np.float32(theta),
+            np.arange(0, 2 * rope_freq, 2, dtype=np.float32) / np.float32(2 * rope_freq),
+        )
+    ).astype(np.float32)
+    pos = position_ids.astype(np.float32)
+    freqs = (pos[:, :, None] * inv_freq[None, None, :]).astype(np.float32)
+    freqs = freqs.reshape(len(pos), -1)
+    freqs = np.concatenate([freqs, freqs], axis=-1)
+    f64 = freqs.astype(np.float64)
+    cos = mx.array(np.cos(f64).astype(np.float32)).astype(dtype)
+    sin = mx.array(np.sin(f64).astype(np.float32)).astype(dtype)
+    return cos, sin
+
+
+def _attention(
     x: mx.array,
-    coords: mx.array,
-    theta: float = 10000.0,
+    w: dict[str, Any],
+    heads: int,
+    head_dim: int,
+    cos: mx.array | None = None,
+    sin: mx.array | None = None,
+    fast_math: bool = False,
 ) -> mx.array:
-    """Apply half-split 3D multimodal RoPE to [B, H, N, D] using [N, 3] (t, y, x) coords."""
-    _, _, _, d = x.shape
-    if d == 128:
-        dims = (16, 24, 24)
+    n = x.shape[0]
+    if "attn.to_qkv" in w:
+        qkv = qlinear(x, w["attn.to_qkv"])
+        q, k, v = mx.split(qkv, 3, axis=-1)
+        q = q.reshape(n, heads, head_dim)
+        k = k.reshape(n, heads, head_dim)
+        v = v.reshape(n, heads, head_dim)
     else:
-        k = max(1, d // 6)
-        dims = (k, k, k)
-
-    angs: list[mx.array] = []
-    for ax, dim in enumerate(dims):
-        inv = 1.0 / (theta ** (mx.arange(0, dim, dtype=mx.float32) / float(dim)))
-        angs.append(coords[:, ax].astype(mx.float32)[:, None] * inv[None, :])
-    angles = mx.concatenate(angs, axis=-1)
-    n = int(angles.shape[-1])
-    cos = mx.cos(angles)[None, None, :, :].astype(x.dtype)
-    sin = mx.sin(angles)[None, None, :, :].astype(x.dtype)
-    a = x[..., :n]
-    b = x[..., n : 2 * n]
-    if 2 * n < d:
-        return mx.concatenate([a * cos - b * sin, a * sin + b * cos, x[..., 2 * n :]], axis=-1)
-    return mx.concatenate([a * cos - b * sin, a * sin + b * cos], axis=-1)
-
-
-class H3DiTBlock(nn.Module):
-    """Single-stream dense DiT transformer block (BF16 on SSD, streamed per layer)."""
-
-    def __init__(self, cfg: H3DiTConfig) -> None:
-        super().__init__()
-        h = cfg.hidden_size
-        inner = cfg.attn_inner_dim
-        self.num_heads = cfg.num_attention_heads
-        self.head_dim = cfg.head_dim
-        self.scale = self.head_dim ** -0.5
-        self.rope_theta = cfg.rope_theta
-
-        self.norm1 = nn.RMSNorm(h, eps=cfg.norm_eps)
-        self.to_q = nn.Linear(h, inner, bias=False)
-        self.to_k = nn.Linear(h, inner, bias=False)
-        self.to_v = nn.Linear(h, inner, bias=False)
-        self.norm_q = nn.RMSNorm(self.head_dim, eps=cfg.norm_eps)
-        self.norm_k = nn.RMSNorm(self.head_dim, eps=cfg.norm_eps)
-        self.to_out = nn.Linear(inner, h, bias=False)
-
-        self.norm2 = nn.RMSNorm(h, eps=cfg.norm_eps)
-        self.ff_proj = nn.Linear(h, cfg.ffn_hidden_size * 2, bias=False)
-        self.ff_out = nn.Linear(cfg.ffn_hidden_size, h, bias=False)
-
-        self.mod_table: mx.array | None = None  # [7, 2, 6, hidden_size] BF16
-
-    def __call__(
-        self,
-        x: mx.array,
-        coords: mx.array | None,
-        step_idx: int = 0,
-        n_img: int | None = None,
-    ) -> mx.array:
-        b, n, c = x.shape
-        if self.mod_table is not None:
-            # Precomputed AdaLN table: [7, 2, 6, C] -> select step_idx, stream 0 (img) & 1 (txt).
-            img_mod = self.mod_table[step_idx, 0]  # [6, C]
-            txt_mod = self.mod_table[step_idx, 1]  # [6, C]
-            if n_img is not None and 0 < n_img < n:
-                img_s = mx.broadcast_to(img_mod[:, None, :], (6, n_img, c))
-                txt_s = mx.broadcast_to(txt_mod[:, None, :], (6, n - n_img, c))
-                mods = mx.concatenate([img_s, txt_s], axis=1)
-            else:
-                mods = mx.broadcast_to(img_mod[:, None, :], (6, n, c))
-            shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = (
-                mods[0][None],
-                mods[1][None],
-                mods[2][None],
-                mods[3][None],
-                mods[4][None],
-                mods[5][None],
+        wq, wk, wv = w["attn.to_q"], w["attn.to_k"], w["attn.to_v"]
+        if "weight_scale" in wq and "weight_scale" in wk and "weight_scale" in wv:
+            from veystrix_render.backends.dit_h3.metal_w8a8 import (
+                rotate_quantize_activations,
+                w8a8_matmul_prequant,
             )
+
+            xq, rs = rotate_quantize_activations(x)
+            q = w8a8_matmul_prequant(xq, rs, wq["weight"], wq["weight_scale"], x.dtype, wq.get("bias")).reshape(n, heads, head_dim)
+            k = w8a8_matmul_prequant(xq, rs, wk["weight"], wk["weight_scale"], x.dtype, wk.get("bias")).reshape(n, heads, head_dim)
+            v = w8a8_matmul_prequant(xq, rs, wv["weight"], wv["weight_scale"], x.dtype, wv.get("bias")).reshape(n, heads, head_dim)
         else:
-            zeros = mx.zeros((1, 1, c), dtype=x.dtype)
-            ones = mx.ones((1, 1, c), dtype=x.dtype)
-            shift_msa = shift_mlp = zeros
-            scale_msa = scale_mlp = zeros
-            gate_msa = gate_mlp = ones
-
-        h = self.norm1(x) * (1.0 + scale_msa) + shift_msa
-        q = self.norm_q(self.to_q(h).reshape(b, n, self.num_heads, self.head_dim)).transpose(0, 2, 1, 3)
-        k = self.norm_k(self.to_k(h).reshape(b, n, self.num_heads, self.head_dim)).transpose(0, 2, 1, 3)
-        v = self.to_v(h).reshape(b, n, self.num_heads, self.head_dim).transpose(0, 2, 1, 3)
-
-        if coords is not None:
-            q = apply_3d_multimodal_rope(q, coords, theta=self.rope_theta)
-            k = apply_3d_multimodal_rope(k, coords, theta=self.rope_theta)
-
-        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale)
-        attn_out = self.to_out(attn.transpose(0, 2, 1, 3).reshape(b, n, self.num_heads * self.head_dim))
-        x = x + gate_msa * attn_out
-
-        h2 = self.norm2(x) * (1.0 + scale_mlp) + shift_mlp
-        gate_up = self.ff_proj(h2)
-        up, gate = mx.split(gate_up, 2, axis=-1)
-        mlp_out = self.ff_out(up * nn.silu(gate))
-        return x + gate_mlp * mlp_out
+            q = qlinear(x, wq).reshape(n, heads, head_dim)
+            k = qlinear(x, wk).reshape(n, heads, head_dim)
+            v = qlinear(x, wv).reshape(n, heads, head_dim)
+    q = rms_norm_torch(q, w["attn.norm_q.weight"], DIT_EPS, fast_math=fast_math)
+    k = rms_norm_torch(k, w["attn.norm_k.weight"], DIT_EPS, fast_math=fast_math)
+    if cos is not None and sin is not None:
+        q = _rope_compiled(q, cos, sin)
+        k = _rope_compiled(k, cos, sin)
+    o = mx.fast.scaled_dot_product_attention(
+        q.transpose(1, 0, 2)[None],
+        k.transpose(1, 0, 2)[None],
+        v.transpose(1, 0, 2)[None],
+        scale=head_dim**-0.5,
+    )
+    o = o[0].transpose(1, 0, 2).reshape(n, heads * head_dim)
+    return qlinear(o, w["attn.to_out.0"])
 
 
-class H3TokenRefiner(nn.Module):
-    """2-layer token refiner for text conditioning tokens (dit/refiner.safetensors)."""
-
-    def __init__(self, cfg: H3DiTConfig) -> None:
-        super().__init__()
-        self.blocks = [H3DiTBlock(cfg) for _ in range(2)]
-        self.final_norm = nn.RMSNorm(cfg.hidden_size, eps=cfg.norm_eps)
-
-    def __call__(self, x: mx.array, coords: mx.array | None = None) -> mx.array:
-        del coords
-        for blk in self.blocks:
-            x = blk(x, None)
-        return self.final_norm(x)
+def _feed_forward(x: mx.array, w: dict[str, Any]) -> mx.array:
+    h = qlinear(x, w["ff.net.0.proj"])
+    value, gate = mx.split(h, 2, axis=-1)
+    return qlinear(_swiglu_compiled(value, gate), w["ff.net.2"])
 
 
-class H3DiTResidentHead(nn.Module):
-    """Small FP32/BF16 resident embeddings, timestep MLP, refiner, and 6 PDD output heads."""
-
-    def __init__(self, cfg: H3DiTConfig) -> None:
-        super().__init__()
-        self.cfg = cfg
-        h = cfg.hidden_size
-        self.proj_in = nn.Linear(cfg.patch_dim, h, bias=True)
-        self.context_embedder = nn.Linear(cfg.text_hidden_size, h, bias=True)
-        self.time_fc1 = nn.Linear(256, h, bias=True)
-        self.time_fc2 = nn.Linear(h, h // 2, bias=True)
-        self.norm_out_norm = nn.RMSNorm(h, eps=cfg.norm_eps)
-        self.norm_out_linear = nn.Linear(h // 2, 2 * h, bias=True)
-        self.pdd_proj_out = [nn.Linear(h, cfg.patch_dim, bias=True) for _ in range(6)]
-        self.norm_out_table: mx.array | None = None  # [7, 2, 5376] BF16
-        self.refiner: H3TokenRefiner | None = None
-
-    def embed_timestep(self, timestep: float) -> mx.array:
-        half = 128
-        freqs = mx.exp(
-            -math.log(10000.0) * mx.arange(0, half, dtype=mx.float32) / float(half)
-        )
-        args = mx.array([float(timestep) * 1000.0], dtype=mx.float32)[:, None] * freqs[None, :]
-        emb = mx.concatenate([mx.cos(args), mx.sin(args)], axis=-1)
-        return self.time_fc2(nn.silu(self.time_fc1(emb)))
-
-    def project_inputs(
-        self,
-        img_patches: mx.array,
-        text_embeds: mx.array,
-        ref_patches: mx.array | None,
-        text_coords: mx.array,
-    ) -> tuple[mx.array, mx.array, mx.array | None]:
-        img_h = self.proj_in(img_patches.astype(mx.float32)).astype(mx.bfloat16)
-        txt_h = self.context_embedder(text_embeds.astype(mx.bfloat16))
-        if self.refiner is not None:
-            txt_h = self.refiner(txt_h, text_coords)
-        ref_h = (
-            self.proj_in(ref_patches.astype(mx.float32)).astype(mx.bfloat16)
-            if ref_patches is not None
-            else None
-        )
-        return img_h, txt_h, ref_h
-
-    def project_output(self, img_hidden: mx.array, cond: mx.array, step_idx: int) -> mx.array:
-        b, _, c = img_hidden.shape
-        if self.norm_out_table is not None:
-            shift = self.norm_out_table[step_idx, 0].astype(mx.float32).reshape(1, 1, c)
-            scale = self.norm_out_table[step_idx, 1].astype(mx.float32).reshape(1, 1, c)
-        else:
-            mods = self.norm_out_linear(nn.silu(cond.astype(mx.float32))).reshape(b, 1, 2, c)
-            shift = mods[:, :, 0, :]
-            scale = mods[:, :, 1, :]
-        h = self.norm_out_norm(img_hidden.astype(mx.float32)) * (1.0 + scale) + shift
-        return self.pdd_proj_out[step_idx](h)
-
-    @classmethod
-    def from_pretrained(cls, model_dir: Path, cfg: H3DiTConfig) -> H3DiTResidentHead:
-        head = cls(cfg)
-        core_path = model_dir / "dit" / "core.safetensors"
-        if not core_path.exists():
-            core_path = model_dir / "resident_head.safetensors"
-
-        if core_path.exists():
-            raw = mx.load(str(core_path))
-            weights: list[tuple[str, mx.array]] = []
-            for k, arr in raw.items():
-                if arr.dtype == mx.uint16:
-                    arr = mx.view(arr, mx.bfloat16)
-                mapped = (
-                    k.replace("time_embedder.linear_1.", "time_fc1.")
-                    .replace("time_embedder.linear_2.", "time_fc2.")
-                    .replace("norm_out.norm.", "norm_out_norm.")
-                    .replace("norm_out.linear.", "norm_out_linear.")
-                )
-                weights.append((mapped, arr.astype(mx.float32)))
-            if weights:
-                head.load_weights(weights, strict=False)
-                mx.eval(head.parameters())
-
-        norm_out_mod = model_dir / "dit" / "modulation" / "norm_out.safetensors"
-        if norm_out_mod.exists():
-            raw_mod = mx.load(str(norm_out_mod))
-            if "table" in raw_mod:
-                arr = raw_mod["table"]
-                head.norm_out_table = (
-                    mx.view(arr, mx.bfloat16) if arr.dtype == mx.uint16 else arr.astype(mx.bfloat16)
-                )
-                mx.eval(head.norm_out_table)
-
-        refiner_path = model_dir / "dit" / "refiner.safetensors"
-        if refiner_path.exists():
-            ref = H3TokenRefiner(cfg)
-            raw_ref = mx.load(str(refiner_path))
-            r_weights: list[tuple[str, mx.array]] = []
-            for k, arr in raw_ref.items():
-                mk = (
-                    k.removeprefix("token_refiner.")
-                    .replace("refiner_blocks.", "blocks.")
-                    .replace(".attn.to_q.", ".to_q.")
-                    .replace(".attn.to_k.", ".to_k.")
-                    .replace(".attn.to_v.", ".to_v.")
-                    .replace(".attn.norm_q.", ".norm_q.")
-                    .replace(".attn.norm_k.", ".norm_k.")
-                    .replace(".attn.to_out.0.", ".to_out.")
-                    .replace(".ff.net.0.proj.", ".ff_proj.")
-                    .replace(".ff.net.2.", ".ff_out.")
-                )
-                if arr.dtype == mx.uint16:
-                    arr = mx.view(arr, mx.bfloat16)
-                r_weights.append((mk, arr.astype(mx.bfloat16)))
-            ref.load_weights(r_weights, strict=False)
-            mx.eval(ref.parameters())
-            head.refiner = ref
-
-        return head
+def transformer_block_forward(
+    h: mx.array,
+    w: dict[str, Any],
+    seg: tuple[mx.array, tuple[int, ...]] | None,
+    mod_stack: mx.array | None,
+    cos: mx.array,
+    sin: mx.array,
+    heads: int,
+    head_dim: int,
+    fast_math: bool = False,
+) -> mx.array:
+    """Single-stream DiT block with one-pass compiled segment AdaLN + gated residual (zero concat)."""
+    norm1 = rms_norm_torch(h, w["norm1.weight"], DIT_EPS, fast_math=fast_math)
+    if mod_stack is not None and seg is not None:
+        ids, rows = seg
+        shift_k = _shift_kernel(rows)
+        gate_k = _gated_add_kernel(rows)
+        n1 = shift_k(norm1, ids, mod_stack[:, 1], mod_stack[:, 0])
+        h = gate_k(h, _attention(n1, w, heads, head_dim, cos, sin, fast_math=fast_math), ids, mod_stack[:, 2])
+        norm2 = rms_norm_torch(h, w["norm2.weight"], DIT_EPS, fast_math=fast_math)
+        n2 = shift_k(norm2, ids, mod_stack[:, 4], mod_stack[:, 3])
+        return gate_k(h, _feed_forward(n2, w), ids, mod_stack[:, 5])
+    h = h + _attention(norm1, w, heads, head_dim, cos, sin, fast_math=fast_math)
+    return h + _feed_forward(rms_norm_torch(h, w["norm2.weight"], DIT_EPS, fast_math=fast_math), w)
 
 
-class LayerStreamLoader:
-    """Streams BF16 DiT blocks + precomputed AdaLN tables with 1-layer single-thread prefetch."""
+def refiner_block_forward(
+    h: mx.array,
+    w: dict[str, Any],
+    heads: int,
+    head_dim: int,
+    fast_math: bool = False,
+) -> mx.array:
+    h = h + _attention(rms_norm_torch(h, w["norm1.weight"], DIT_EPS, fast_math=fast_math), w, heads, head_dim, fast_math=fast_math)
+    return h + _feed_forward(rms_norm_torch(h, w["norm2.weight"], DIT_EPS, fast_math=fast_math), w)
+
+
+class H3DiT:
+    """Streaming or resident MiniMax-H3-Image DiT with background preadv + double-buffered async_eval."""
 
     def __init__(
         self,
         model_dir: Path,
         cfg: H3DiTConfig,
+        stream: bool | None = None,
         prefetch: bool = True,
+        resident_blocks: int = 0,
+        fast_math: bool = True,
+        dtype=BF16,
     ) -> None:
         self.model_dir = Path(model_dir)
+        self.dit_dir = self.model_dir / "dit"
         self.cfg = cfg
+        self.dtype = dtype
         self.prefetch = bool(prefetch)
-        self._executor = ThreadPoolExecutor(max_workers=1) if self.prefetch else None
-        self._pending: dict[int, Future[H3DiTBlock]] = {}
-        self._lock = threading.Lock()
+        self.fast_math = bool(fast_math)
 
-    def _load_layer_sync(self, layer_idx: int) -> H3DiTBlock:
-        block = H3DiTBlock(self.cfg)
-        sf_path = self.model_dir / "dit" / "blocks" / f"{layer_idx:02d}.safetensors"
-        if not sf_path.exists():
-            sf_path = self.model_dir / f"layer_{layer_idx:02d}.safetensors"
+        meta_path = self.dit_dir / "dit.json"
+        self.meta: dict[str, Any] = (
+            json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
+        )
 
-        if sf_path.exists():
-            prefix = f"transformer_blocks.{layer_idx}."
-            raw_blk = mx.load(str(sf_path))
-            weights: list[tuple[str, mx.array]] = []
-            for k, arr in raw_blk.items():
-                mk = (
-                    k.removeprefix(prefix)
-                    .replace("attn.to_q.", "to_q.")
-                    .replace("attn.to_k.", "to_k.")
-                    .replace("attn.to_v.", "to_v.")
-                    .replace("attn.norm_q.", "norm_q.")
-                    .replace("attn.norm_k.", "norm_k.")
-                    .replace("attn.to_out.0.", "to_out.")
-                    .replace("ff.net.0.proj.", "ff_proj.")
-                    .replace("ff.net.2.", "ff_out.")
+        self._block_paths: list[Path] = []
+        for i in range(cfg.num_layers):
+            p = self.dit_dir / "blocks" / f"{i:02d}.safetensors"
+            if not p.exists():
+                p = self.model_dir / f"layer_{i:02d}.safetensors"
+            self._block_paths.append(p)
+
+        core_path = self.dit_dir / "core.safetensors"
+        if not core_path.exists():
+            core_path = self.model_dir / "resident_head.safetensors"
+
+        h = cfg.hidden_size
+        pdim = cfg.patch_dim
+        if core_path.exists():
+            core = mx.load(str(core_path))
+
+            def _get(k: str, shape: tuple[int, ...], dt, ones: bool = False) -> mx.array:
+                if k in core:
+                    return _as_bf16(core[k]).astype(dt)
+                return mx.ones(shape, dtype=dt) if ones else mx.zeros(shape, dtype=dt)
+
+            self.proj_in = (
+                _get("proj_in.weight", (h, pdim), F32),
+                _get("proj_in.bias", (h,), F32),
+            )
+            self.context_embedder = (
+                _get("context_embedder.weight", (h, cfg.text_hidden_size), dtype),
+                _get("context_embedder.bias", (h,), dtype),
+            )
+            self.norm_out_weight = _get("norm_out.norm.weight", (h,), dtype, ones=True)
+            self.heads = [
+                (
+                    _get(f"pdd_proj_out.{i}.weight", (pdim, h), F32),
+                    _get(f"pdd_proj_out.{i}.bias", (pdim,), F32),
                 )
-                if arr.dtype == mx.uint16:
-                    arr = mx.view(arr, mx.bfloat16)
-                weights.append((mk, arr.astype(mx.bfloat16)))
-            if weights:
-                block.load_weights(weights, strict=False)
-                mx.eval(block.parameters())
+                for i in range(6)
+            ]
         else:
-            block.set_dtype(mx.bfloat16)
-            mx.eval(block.parameters())
+            self.proj_in = (mx.zeros((h, pdim), dtype=F32), mx.zeros((h,), dtype=F32))
+            self.context_embedder = (
+                mx.zeros((h, cfg.text_hidden_size), dtype=dtype),
+                mx.zeros((h,), dtype=dtype),
+            )
+            self.norm_out_weight = mx.ones((h,), dtype=dtype)
+            self.heads = [
+                (mx.zeros((pdim, h), dtype=F32), mx.zeros((pdim,), dtype=F32)) for _ in range(6)
+            ]
 
-        mod_path = self.model_dir / "dit" / "modulation" / f"{layer_idx:02d}.safetensors"
-        if mod_path.exists():
-            raw_mod = mx.load(str(mod_path))
-            if "table" in raw_mod:
-                arr = raw_mod["table"]
-                block.mod_table = (
-                    mx.view(arr, mx.bfloat16) if arr.dtype == mx.uint16 else arr.astype(mx.bfloat16)
-                )
-                mx.eval(block.mod_table)
-        return block
+        mod_out_path = self.dit_dir / "modulation" / "norm_out.safetensors"
+        if mod_out_path.exists():
+            mod_out = mx.load(str(mod_out_path))
+            self.norm_out_table: mx.array | None = _as_bf16(mod_out["table"]).astype(dtype)
+            if "timesteps" in mod_out:
+                self.timesteps = np.array(mod_out["timesteps"]).astype(np.float32)
+            else:
+                from veystrix_render.backends.dit_h3.layout import REFERENCE_T, sampling_grid
 
-    def schedule_prefetch(self, layer_idx: int) -> None:
-        if not self.prefetch or self._executor is None or layer_idx >= self.cfg.num_layers:
-            return
-        with self._lock:
-            if layer_idx not in self._pending:
-                self._pending[layer_idx] = self._executor.submit(self._load_layer_sync, layer_idx)
+                t_grid, _ = sampling_grid()
+                self.timesteps = np.concatenate([t_grid, np.array([REFERENCE_T], dtype=np.float32)])
+        else:
+            self.norm_out_table = None
+            from veystrix_render.backends.dit_h3.layout import REFERENCE_T, sampling_grid
 
-    def acquire_layer(self, layer_idx: int) -> H3DiTBlock:
-        with self._lock:
-            fut = self._pending.pop(layer_idx, None)
-        if fut is not None:
-            return fut.result()
-        return self._load_layer_sync(layer_idx)
+            t_grid, _ = sampling_grid()
+            self.timesteps = np.concatenate([t_grid, np.array([REFERENCE_T], dtype=np.float32)])
+
+        self.tables: list[mx.array | None] = []
+        for i in range(cfg.num_layers):
+            mp = self.dit_dir / "modulation" / f"{i:02d}.safetensors"
+            if mp.exists():
+                self.tables.append(_as_bf16(mx.load(str(mp))["table"]).astype(dtype))
+            else:
+                self.tables.append(None)
+
+        to_eval = [self.proj_in, self.context_embedder, self.norm_out_weight, self.heads]
+        if self.norm_out_table is not None:
+            to_eval.append(self.norm_out_table)
+        valid_tables = [t for t in self.tables if t is not None]
+        if valid_tables:
+            to_eval.append(valid_tables)
+        mx.eval(*to_eval)
+
+        self.stream = True if stream is None else bool(stream)
+        self.resident_blocks = (
+            cfg.num_layers if not self.stream else max(0, min(cfg.num_layers, int(resident_blocks)))
+        )
+        self._prefetcher = SafetensorsPrefetcher(enabled=self.stream and self.prefetch)
+        self._pin_cache: dict[int, dict[str, Any]] = {}
+        if not self.stream:
+            for i in range(cfg.num_layers):
+                self._pin_cache[i] = self._load_block(i)
+            mx.eval(arrays(self._pin_cache))
 
     def close(self) -> None:
-        with self._lock:
-            for fut in self._pending.values():
-                fut.cancel()
-            self._pending.clear()
-        if self._executor is not None:
-            self._executor.shutdown(wait=False)
-            self._executor = None
+        self._prefetcher.close()
+        self._pin_cache.clear()
+
+    def t_index(self, t: float) -> int:
+        hits = np.nonzero(np.isclose(self.timesteps, np.float32(t), atol=1e-5))[0]
+        if not len(hits):
+            return int(np.argmin(np.abs(self.timesteps - np.float32(t))))
+        return int(hits[0])
+
+    def _synthetic_block(self) -> dict[str, Any]:
+        h = self.cfg.hidden_size
+        inner = self.cfg.attn_inner_dim
+        ffn = self.cfg.ffn_hidden_size
+        dt = self.dtype
+        return {
+            "attn.to_q": {"weight": mx.zeros((inner, h), dtype=dt)},
+            "attn.to_k": {"weight": mx.zeros((inner, h), dtype=dt)},
+            "attn.to_v": {"weight": mx.zeros((inner, h), dtype=dt)},
+            "attn.to_out.0": {"weight": mx.zeros((h, inner), dtype=dt)},
+            "ff.net.0.proj": {"weight": mx.zeros((ffn * 2, h), dtype=dt)},
+            "ff.net.2": {"weight": mx.zeros((h, ffn), dtype=dt)},
+            "norm1.weight": mx.ones((h,), dtype=dt),
+            "norm2.weight": mx.ones((h,), dtype=dt),
+            "attn.norm_q.weight": mx.ones((self.cfg.head_dim,), dtype=dt),
+            "attn.norm_k.weight": mx.ones((self.cfg.head_dim,), dtype=dt),
+        }
+
+    def _load_block(self, i: int) -> dict[str, Any]:
+        sf_path = self._block_paths[i]
+        if not sf_path.exists():
+            return self._synthetic_block()
+        params = self._prefetcher.acquire(sf_path)
+        layers = _extract_block_fast(params, f"transformer_blocks.{i}.", self.meta)
+        return _cast_tree(layers, self.dtype) if self.dtype != BF16 else layers
+
+    def block(self, i: int) -> dict[str, Any]:
+        cached = self._pin_cache.get(i)
+        if cached is not None:
+            return cached
+        blk = self._load_block(i)
+        if i < self.resident_blocks:
+            self._pin_cache[i] = blk
+        return blk
+
+    def warm_first_block(self) -> None:
+        """Start background preadv of block 0 while embed_text/proj_in runs on GPU."""
+        if self.stream and self.prefetch and self._block_paths and 0 not in self._pin_cache:
+            self._prefetcher.prefetch(self._block_paths[0])
+
+    def embed_text(self, prompt_embeds: mx.array) -> mx.array:
+        """Run context_embedder + 2-layer token refiner ONCE per image -> (N_text, hidden)."""
+        if prompt_embeds.ndim == 3:
+            prompt_embeds = prompt_embeds[0]
+        h = linear(prompt_embeds.astype(self.dtype), *self.context_embedder)
+        refiner_path = self.dit_dir / "refiner.safetensors"
+        if refiner_path.exists():
+            params = mx.load(str(refiner_path))
+            for i in range(NUM_REFINER):
+                w = _extract_block_fast(params, f"token_refiner.refiner_blocks.{i}.")
+                if self.dtype != BF16:
+                    w = _cast_tree(w, self.dtype)
+                h = refiner_block_forward(
+                    h, w, self.cfg.num_attention_heads, self.cfg.head_dim, fast_math=self.fast_math
+                )
+                mx.eval(h)
+                del w
+            fn_w = _as_bf16(params["token_refiner.final_norm.weight"]).astype(self.dtype)
+            h = rms_norm_torch(h, fn_w, DIT_EPS, fast_math=self.fast_math)
+            del params
+        mx.eval(h)
+        return h
+
+    def forward_step(
+        self,
+        image_rows: mx.array,
+        text_h: mx.array,
+        runs: list[tuple[int, int, int, int]],
+        rope: tuple[mx.array, mx.array],
+        head_idx: int,
+        target: slice,
+        on_block: Callable[[int, int], None] | None = None,
+        has_next_step: bool = False,
+    ) -> mx.array:
+        """Double-buffered GPU async_eval + background page-aligned preadv across all 50 blocks."""
+        cos, sin = rope
+        image_h = mx.addmm(self.proj_in[1], image_rows.astype(F32), self.proj_in[0].T).astype(self.dtype)
+        h = mx.concatenate([text_h, image_h], axis=0)
+
+        combos = sorted({(t, tag) for _, _, t, tag in runs})
+        key = {c: j for j, c in enumerate(combos)}
+        block_runs = [(s, e, key[(t, tag)]) for s, e, t, tag in runs]
+        seg = _build_segment_index(block_runs)
+
+        n_blocks = self.cfg.num_layers
+        heads = self.cfg.num_attention_heads
+        head_dim = self.cfg.head_dim
+        fast_math = self.fast_math
+        do_prefetch = self.stream and self.prefetch
+
+        previous: mx.array | None = None
+        for i in range(n_blocks):
+            if on_block is not None:
+                on_block(i + 1, n_blocks)
+
+            # Kick off background SSD preadv of the NEXT block before acquiring current block
+            if do_prefetch:
+                if i + 1 < n_blocks and (i + 1) not in self._pin_cache:
+                    self._prefetcher.prefetch(self._block_paths[i + 1])
+                elif i + 1 == n_blocks and has_next_step and 0 not in self._pin_cache:
+                    self._prefetcher.prefetch(self._block_paths[0])
+
+            w = self.block(i)
+            table = self.tables[i]
+            mod_stack = (
+                mx.stack([table[t, tag] for (t, tag) in combos], axis=0)
+                if table is not None
+                else None
+            )
+            h = transformer_block_forward(
+                h, w, seg, mod_stack, cos, sin, heads, head_dim, fast_math=fast_math
+            )
+            # Double-buffered GPU pipelining: queue block i asynchronously, wait only for block i-1!
+            # Keeps at most 2 blocks alive (~2.2 GB peak) while eliminating GPU idle stalls.
+            if do_prefetch:
+                mx.async_eval(h)
+                if previous is not None:
+                    mx.eval(previous)
+                previous = h
+            else:
+                mx.eval(h)
+            del w
+
+        if previous is not None:
+            mx.eval(previous)
+
+        t_target = runs[-1][2]
+        ht = rms_norm_torch(h[target], self.norm_out_weight, DIT_EPS, fast_math=fast_math)
+        if self.norm_out_table is not None:
+            shift = self.norm_out_table[t_target, 0]
+            scale = self.norm_out_table[t_target, 1]
+            ht = modulate_affine(ht, scale, shift).astype(F32)
+        else:
+            ht = ht.astype(F32)
+        weight, bias = self.heads[head_idx]
+        return mx.addmm(bias, ht, weight.T)

@@ -46,7 +46,7 @@ veystrix-render = "veystrix_render.cli:main"
 include = ["veystrix_render*"]
 
 [tool.setuptools.package-data]
-veystrix_render = ["web/static/*"]
+veystrix_render = ["web/static/*", "backends/dit_h3/kernels/*.metal"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
