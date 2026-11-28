@@ -80,12 +80,44 @@ def main() -> int:
 
     api.create_repo(repo_id=args.repo_id, repo_type="model", exist_ok=True)
     print(f"Uploading {model_dir} to https://huggingface.co/{args.repo_id} ...")
-    api.upload_large_folder(
-        folder_path=str(model_dir),
-        repo_id=args.repo_id,
-        repo_type="model",
-        num_workers=args.num_workers,
-    )
+    if hasattr(api, "upload_large_folder"):
+        api.upload_large_folder(
+            folder_path=str(model_dir),
+            repo_id=args.repo_id,
+            repo_type="model",
+            num_workers=args.num_workers,
+        )
+    else:
+        from huggingface_hub import CommitOperationAdd
+
+        existing = set(api.list_repo_files(repo_id=args.repo_id, repo_type="model"))
+        all_files = sorted(
+            (p for p in model_dir.rglob("*") if p.is_file() and not p.name.startswith(".")),
+            key=lambda p: p.stat().st_size,
+        )
+        pending = [
+            p for p in all_files
+            if p.relative_to(model_dir).as_posix() not in existing
+        ]
+        print(f"Found {len(all_files)} local files ({len(pending)} remaining to upload).")
+        batch_size = 8
+        for i in range(0, len(pending), batch_size):
+            batch = pending[i : i + batch_size]
+            ops = [
+                CommitOperationAdd(
+                    path_in_repo=p.relative_to(model_dir).as_posix(),
+                    path_or_fileobj=str(p),
+                )
+                for p in batch
+            ]
+            names = ", ".join(op.path_in_repo for op in ops)
+            print(f"[{i + 1}-{i + len(batch)}/{len(pending)}] Committing: {names}", flush=True)
+            api.create_commit(
+                repo_id=args.repo_id,
+                repo_type="model",
+                operations=ops,
+                commit_message=f"Upload batch {i // batch_size + 1} ({len(batch)} files)",
+            )
     print(f"Upload complete: https://huggingface.co/{args.repo_id}")
     return 0
 
